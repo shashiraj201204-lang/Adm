@@ -301,6 +301,16 @@ def _inc_team_log_matches(gid: str, delta: int = 1) -> None:
     st[gid] = rec
     _save_team_stats(st)
 
+def _read_glory_file() -> int:
+    if os.path.exists(GLORY_FILE):
+        try:
+            with open(GLORY_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return int(data.get("glory", 0))
+        except Exception:
+            pass
+    return 0
+
 
 # ==================== LOGGING ====================
 class Colors:
@@ -759,17 +769,6 @@ def _scan_unparsed_logs():
 
 # ==================== GLORY PERSISTENCE ====================
 _glory_memo: Optional[int] = None
-
-
-def _read_glory_file() -> int:
-    if os.path.exists(GLORY_FILE):
-        try:
-            with open(GLORY_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            return int(data.get("glory", 0))
-        except Exception:
-            pass
-    return 0
 
 
 def _load_glory() -> int:
