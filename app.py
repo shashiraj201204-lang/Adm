@@ -113,7 +113,7 @@ _INSTANCE_ID = uuid.uuid4().hex[:12]
 BRAND = "XIRUS MODZ"
 
 TEAMS_DIR = os.path.join(CURRENT_DIR, "teams")
-TEMPLATES_DIR = os.path.join(CURRENT_DIR, "templates")
+TEMPLATES_DIR = os.path.join(CURRENT_DIR, "")
 ASSETS_DIR = os.path.join(CURRENT_DIR, "assets")
 CLAN_HISTORY_FILE = os.path.join(CURRENT_DIR, "clan_history.json")
 DEVICES_FILE = os.path.join(CURRENT_DIR, "devices.json")
