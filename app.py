@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 # ==============================================================================
-#  XIRUS MODZ — Battle Royale Auto Glory System
-#  Brand: XIRUS MODZ | Mode: BR Rank Glory | Architecture: AIOHTTP Web
-#  Public panel — no login. Styled guest names. 7s auto-retry on stuck squads.
+#  XIRUS MODZ — Battle Royale Auto Glory System (Fixed Full)
+#  Brand: XIRUS MODZ | Mode: BR Rank Glory | Public Panel (No Login)
+#  Styled guest names | 7s auto-retry on stuck squads | Accurate glory tracking
 # ==============================================================================
 import os
 os.environ["PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION"] = "python"
@@ -66,11 +66,14 @@ from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad, unpad
 import httpx
 
-# ==================== EXISTING ENGINE MODULES (DO NOT MODIFY THOSE FILES) ====================
+# Existing engine modules (do not modify those files)
 import br_engine
 from squad_pool import SquadWorkerPool
 from guest_generator import AccountGenerator, build_login_and_data_payloads
-from cluster_router import cluster_router
+try:
+    from cluster_router import cluster_router
+except Exception:
+    cluster_router = None
 
 try:
     import CGUFF_pb2
@@ -113,12 +116,13 @@ _INSTANCE_ID = uuid.uuid4().hex[:12]
 BRAND = "XIRUS MODZ"
 
 TEAMS_DIR = os.path.join(CURRENT_DIR, "teams")
-TEMPLATES_DIR = os.path.join(CURRENT_DIR, "")
+TEMPLATES_DIR = os.path.join(CURRENT_DIR, "templates")
 ASSETS_DIR = os.path.join(CURRENT_DIR, "assets")
 CLAN_HISTORY_FILE = os.path.join(CURRENT_DIR, "clan_history.json")
 DEVICES_FILE = os.path.join(CURRENT_DIR, "devices.json")
 TOKEN_CACHE_FILE = os.path.join(CURRENT_DIR, "token_cache.json")
 GLORY_FILE = os.path.join(CURRENT_DIR, "glory.json")
+TEAM_STATS_FILE = os.path.join(CURRENT_DIR, "team_stats.json")
 
 os.makedirs(TEAMS_DIR, exist_ok=True)
 os.makedirs(TEMPLATES_DIR, exist_ok=True)
@@ -138,7 +142,6 @@ NEW_MATCH_DELAY = 0.05
 MAX_MATCH_DURATION = 1500
 MATCH_IDLE_TIMEOUT = 25.0
 
-# Capacity
 MAX_CONCURRENT_PER_MEMBER = 250
 MAX_CONCURRENT_SQUAD = 1
 MAX_CONCURRENT_MATCHES = 2000
@@ -153,8 +156,12 @@ TEAM_MEMBER_START_DELAY = 0.15
 TEAM_FINAL_WAIT = 0.1
 TEAM_READY_DELAY = 0.1
 
+# Retry config
+RETRY_DELAY_SECONDS = 7.0
+STUCK_GRACE_SECONDS = 5.0
 
-# ==================== AES KEYS (obfuscated unwrap — same as original) ====================
+
+# ==================== AES KEYS ====================
 def _unwrap_aes_cfg():
     import hashlib as _hl, hmac as _hm, zlib as _zl
     from Crypto.Cipher import AES as _AE
@@ -222,6 +229,79 @@ _global_match_counter: Dict[str, int] = {}
 _global_match_lock = asyncio.Lock()
 
 
+# ==================== GLOBAL RETRY / STATS STATE ====================
+_stuck_since: Dict[str, float] = {}
+_retry_logged: Dict[str, float] = {}
+_retry_in_progress: set = set()
+_user_stopped_clans: set = set()
+_pending_rebuild_clans: set = set()
+_retry_counts: Dict[str, List[float]] = {}
+_RETRY_WINDOW = 1800.0
+_RETRY_MAX_PER_WINDOW = 40
+_team_log_matches: Dict[str, int] = {}
+_team_stats_memo: Optional[dict] = None
+_team_stats_memo_time: float = 0.0
+_TEAM_STATS_TTL = 2.0
+_clan_sync_inflight: set = set()
+_launch_lock = asyncio.Lock()
+_last_launch_cfg: Dict[str, dict] = {}
+_parsed_log_ids: set = set()
+
+
+def _load_team_stats() -> dict:
+    global _team_stats_memo, _team_stats_memo_time
+    now = time.time()
+    if _team_stats_memo is not None and (now - _team_stats_memo_time) < _TEAM_STATS_TTL:
+        return _team_stats_memo
+    data = {}
+    if os.path.exists(TEAM_STATS_FILE):
+        try:
+            with open(TEAM_STATS_FILE, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            if isinstance(d, dict):
+                data = d
+        except Exception:
+            pass
+    _team_stats_memo = data
+    _team_stats_memo_time = now
+    return data
+
+
+def _save_team_stats(data: dict) -> None:
+    global _team_stats_memo, _team_stats_memo_time
+    _team_stats_memo = data
+    _team_stats_memo_time = time.time()
+    try:
+        tmp = TEAM_STATS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, TEAM_STATS_FILE)
+    except Exception:
+        pass
+
+
+def _get_team_log_matches(gid: str) -> int:
+    gid = str(gid or "")
+    if gid in _team_log_matches:
+        return int(_team_log_matches[gid])
+    st = _load_team_stats()
+    return int((st.get(gid) or {}).get("matches_completed", 0) or 0)
+
+
+def _inc_team_log_matches(gid: str, delta: int = 1) -> None:
+    gid = str(gid or "")
+    if not gid:
+        return
+    cur = _get_team_log_matches(gid) + int(delta)
+    _team_log_matches[gid] = cur
+    st = _load_team_stats()
+    rec = st.get(gid) or {}
+    rec["matches_completed"] = cur
+    rec["updated_at"] = time.time()
+    st[gid] = rec
+    _save_team_stats(st)
+
+
 # ==================== LOGGING ====================
 class Colors:
     GREEN = "\033[92m"
@@ -274,6 +354,9 @@ class BotState:
         self.matches_started = 0
         self.total_exp_gained = 0
         self.total_gained_glory = 0
+        self.parsed_glory_gained = 0
+        self.parsed_match_closed = 0
+        self._match_rr = 0
         self.create_progress: List[str] = []
         self.creating = False
         self.create_meta: Dict[str, Any] = {
@@ -291,11 +374,18 @@ class BotState:
         self._queue_lock = asyncio.Lock()
         self._timer_tasks: Dict[str, asyncio.Task] = {}
         self.guild_join_feedback: Dict[str, dict] = {}
+        self.started_glory = _read_glory_file()
+        self._log_seq = 0
+        self._parsed_log_keys = set()
 
     def record_join_feedback(self, clan_id: str, ok: bool, err: str = "", reset: bool = False):
         cid = str(clan_id or "").strip()
         if not cid or not cid.isdigit():
             return
+        up = str(err or "").upper()
+        if "ALREADY_IN" in up or "ALREADY_APPLY" in up:
+            ok = True
+            err = ""
         if reset or cid not in self.guild_join_feedback:
             self.guild_join_feedback[cid] = {"ok": 0, "fail": 0, "errors": [], "updated_at": time.time()}
         rec = self.guild_join_feedback[cid]
@@ -313,7 +403,12 @@ class BotState:
         try:
             text = str(msg)
             t = datetime.now().strftime("%H:%M:%S")
-            self.logs.append({"t": time.time(), "time": t, "message": text, "level": level})
+            self._log_seq += 1
+            entry = {"t": time.time(), "time": t, "message": text, "level": level, "seq": self._log_seq, "_parsed": True}
+            _process_log_entry(self, entry)
+            text = entry["message"]
+            level = entry["level"]
+            self.logs.append(entry)
             if len(self.logs) > 600:
                 self.logs = self.logs[-600:]
             if "rejected join:" in text:
@@ -396,7 +491,7 @@ class BotState:
             "initial_exp": existing.get("initial_exp", exp),
             "gained_exp": existing.get("gained_exp", 0),
             "matches": existing.get("matches", 0),
-            "matches_played": existing.get("matches", 0),
+            "matches_played": existing.get("matches_played", existing.get("matches", 0)),
             "active_matches": existing.get("active_matches", 0),
             "last_match_time": existing.get("last_match_time", "Ready"),
             "is_paused": (cur_status == "PAUSED"),
@@ -483,6 +578,163 @@ class BotState:
         self.writers[str(uid)] = []
 
 
+# ==================== LOG PARSER FOR RETRY + GLORY + STATUS ====================
+def _find_team_by_uid(uid: str) -> Optional[dict]:
+    uid = str(uid or "")
+    if not uid:
+        return None
+    for t in load_all_team_files():
+        for a in t.get("accounts", []):
+            if str(a.get("uid")) == uid or str(a.get("account_id")) == uid:
+                return t
+    return None
+
+
+def _team_connected_count(accounts: list) -> int:
+    cnt = 0
+    for a in accounts or []:
+        uid_s = str(a.get("uid") or "")
+        acc_id = str(a.get("account_id") or "")
+        live = bot_state.get_account(uid_s) or bot_state.get_account(acc_id)
+        st = str(live.get("status", "")).upper()
+        if st in ("ONLINE", "IN_MATCH", "SEARCHING", "IN_TEAM"):
+            cnt += 1
+    return cnt
+
+
+def _team_any_active_match(accounts: list) -> bool:
+    for a in accounts or []:
+        uid_s = str(a.get("uid") or "")
+        acc_id = str(a.get("account_id") or "")
+        live = bot_state.get_account(uid_s) or bot_state.get_account(acc_id)
+        if int(live.get("active_matches", 0) or 0) > 0:
+            return True
+        if str(live.get("status", "")).upper() == "IN_MATCH":
+            return True
+    return False
+
+
+def _process_log_entry(state: "BotState", entry: dict):
+    msg = str(entry.get("message") or "")
+    low = msg.lower()
+
+    # Suppress/convert duplicate clan join error into OK
+    if "br_clan_already_in_other_clan" in low:
+        m_cid = re.search(r"JOIN\s+(\d+)\s+FAILED", msg)
+        cid = m_cid.group(1) if m_cid else ""
+        entry["message"] = f"[CLAN OK] Guild {cid} already joined/requested (duplicate)"
+        entry["level"] = "success"
+        if cid:
+            state.record_join_feedback(cid, True)
+        return
+
+    # [ONLINE] <uid> CONNECTED
+    m = re.search(r"\[ONLINE\]\s+(\d+)\s+CONNECTED", msg, re.I)
+    if m:
+        uid = m.group(1)
+        acc = state.get_account(uid)
+        if acc and not acc.get("is_paused"):
+            state.update_status(acc.get("uid") or uid, "ONLINE")
+        t = _find_team_by_uid(uid)
+        if t:
+            gid = str(t.get("group_id") or "")
+            if gid:
+                _stuck_since.pop(gid, None)
+                _retry_logged.pop(gid, None)
+        return
+
+    # [LOGIN] GUEST <uid>
+    m = re.search(r"\[LOGIN\]\s+GUEST\s+(\d+)", msg, re.I)
+    if m:
+        uid = m.group(1)
+        acc = state.get_account(uid)
+        if acc and str(acc.get("status", "")).upper() not in ("ONLINE", "IN_MATCH", "PAUSED"):
+            state.update_status(acc.get("uid") or uid, "CONNECTING")
+        return
+
+    # WORKER <uid> STOPPED
+    m = re.search(r"WORKER\s+(\d+)\s+STOPPED", msg, re.I)
+    if m:
+        uid = m.group(1)
+        acc = state.get_account(uid)
+        if acc:
+            state.update_status(acc.get("uid") or uid, "OFFLINE", 0)
+        t = _find_team_by_uid(uid)
+        if t:
+            gid = str(t.get("group_id") or "")
+            if gid and gid not in _retry_in_progress:
+                _stuck_since.setdefault(gid, time.time())
+        return
+
+    # WAITING FOR FULL SQUAD (x/y ONLINE)
+    m = re.search(r"WAITING FOR FULL SQUAD.*?\((\d+)\s*/\s*(\d+)\s+ONLINE\)", msg, re.I)
+    if m:
+        online = int(m.group(1))
+        total = int(m.group(2))
+        now = time.time()
+        for t in load_all_team_files():
+            gid = str(t.get("group_id") or "")
+            if not gid or gid in _retry_in_progress:
+                continue
+            accs = t.get("accounts") or []
+            if not accs:
+                continue
+            if _team_any_active_match(accs):
+                _stuck_since.pop(gid, None)
+                continue
+            conn = _team_connected_count(accs)
+            if conn < len(accs):
+                _stuck_since.setdefault(gid, now)
+        return
+
+    # MATCH CLOSED / FINISHED
+    if re.search(r"MATCH\s+CLOSED|MATCH\s+FINISHED|NATURAL\s+MATCH\s+COMPLETE|SERVER\s+MATCH\s+FINISHED|MATCH\s+COMPLETED", msg, re.I):
+        state.parsed_match_closed += 1
+        # Attribute fallback only if main bot_state matches_played isn't updating
+        teams = load_all_team_files()
+        candidates = []
+        for t in teams:
+            accs = t.get("accounts") or []
+            if not accs:
+                continue
+            if _team_any_active_match(accs):
+                candidates.append(t)
+        if not candidates:
+            for t in teams:
+                accs = t.get("accounts") or []
+                if _team_connected_count(accs) > 0:
+                    candidates.append(t)
+        if candidates:
+            idx = state._match_rr % len(candidates)
+            state._match_rr += 1
+            gid = str(candidates[idx].get("group_id") or "")
+            if gid:
+                # Only use log fallback if no bot in this team has matches_played > 0
+                accs = candidates[idx].get("accounts") or []
+                any_live_mp = False
+                for a in accs:
+                    uid_s = str(a.get("uid") or "")
+                    acc_id = str(a.get("account_id") or "")
+                    live = state.get_account(uid_s) or state.get_account(acc_id)
+                    if int(live.get("matches_played", live.get("matches", 0)) or 0) > 0:
+                        any_live_mp = True
+                        break
+                if not any_live_mp:
+                    _inc_team_log_matches(gid, 1)
+        return
+
+    # [GLORY] Updated: old -> new (+delta)
+    m = re.search(r"\[GLORY\]\s+Updated:\s*\d+\s*->\s*\d+\s*\(\+(\d+)\)", msg, re.I)
+    if m:
+        try:
+            delta = int(m.group(1))
+            state.parsed_glory_gained += delta
+            state.total_gained_glory += delta
+        except Exception:
+            pass
+        return
+
+
 bot_state = BotState()
 try:
     br_engine.set_bot_state(bot_state)
@@ -491,37 +743,57 @@ except Exception:
 squad_pool = SquadWorkerPool()
 
 
+def _scan_unparsed_logs():
+    try:
+        logs = bot_state.logs
+        if not logs:
+            return
+        for entry in logs[-80:]:
+            if entry.get("_parsed"):
+                continue
+            entry["_parsed"] = True
+            _process_log_entry(bot_state, entry)
+    except Exception:
+        pass
+
+
 # ==================== GLORY PERSISTENCE ====================
 _glory_memo: Optional[int] = None
+
+
+def _read_glory_file() -> int:
+    if os.path.exists(GLORY_FILE):
+        try:
+            with open(GLORY_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return int(data.get("glory", 0))
+        except Exception:
+            pass
+    return 0
 
 
 def _load_glory() -> int:
     global _glory_memo
     if _glory_memo is not None:
         return _glory_memo
-    if os.path.exists(GLORY_FILE):
-        try:
-            with open(GLORY_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                _glory_memo = int(data.get("glory", 0))
-                return _glory_memo
-        except Exception:
-            pass
-    return 0
+    _glory_memo = _read_glory_file()
+    return _glory_memo
 
 
 def _save_glory(n: int) -> None:
     global _glory_memo
     _glory_memo = int(n)
     try:
-        with open(GLORY_FILE, "w", encoding="utf-8") as f:
-            json.dump({"glory": n, "updated_at": datetime.now().isoformat()}, f, separators=(",", ":"))
+        tmp = GLORY_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"glory": int(n), "updated_at": datetime.now().isoformat()}, f, separators=(",", ":"))
+        os.replace(tmp, GLORY_FILE)
     except Exception:
         pass
 
 
 async def add_glory(n: int = 1) -> int:
-    cur = _load_glory()
+    cur = max(_load_glory(), _read_glory_file())
     new_val = cur + n
     _save_glory(new_val)
     bot_state.total_gained_glory += int(n)
@@ -682,12 +954,6 @@ def _random_sup_digits(min_len=1, max_len=1):
 
 
 def _generate_xirus_name():
-    """
-    Styled guest names — matches your examples:
-      xɪʀᴜꜱ⁴⁷ᴍᴏᴅᴢ⁹
-      xɪʀᴜꜱ⁸ᴍᴏᴅᴢ⁹⁸
-      ³xɪʀᴜꜱ⁷ᴍᴏᴅᴢ⁹
-    """
     x = _XIRUS_STYLED
     m = _MODZ_STYLED
     templates = [
@@ -696,153 +962,6 @@ def _generate_xirus_name():
         lambda: f"{_random_sup_digits(1, 1)}{x}{_random_sup_digits(1, 1)}{m}{_random_sup_digits(1, 1)}",
     ]
     return random.choice(templates)()
-
-
-# ==================== AUTO-RETRY STUCK SQUAD (7s) ====================
-_retry_in_progress: set = set()
-_stuck_since: Dict[str, float] = {}
-_retry_logged: Dict[str, float] = {}
-_retry_counts: Dict[str, list] = {}  # clan_id -> [timestamps]
-_RETRY_WINDOW = 1800.0   # 30 minutes
-_RETRY_MAX_PER_WINDOW = 40
-
-
-def _team_online_count(accounts: list) -> int:
-    online = 0
-    for a in accounts:
-        uid_s = str(a.get("uid") or "")
-        acc_id = str(a.get("account_id") or "")
-        live = bot_state.get_account(uid_s) or bot_state.get_account(acc_id)
-        st = str(live.get("status", "")).upper()
-        if st in ("ONLINE", "IN_MATCH", "SEARCHING", "IN_TEAM"):
-            online += 1
-    return online
-
-
-def _team_has_started_match(accounts: list) -> bool:
-    for a in accounts:
-        uid_s = str(a.get("uid") or "")
-        acc_id = str(a.get("account_id") or "")
-        live = bot_state.get_account(uid_s) or bot_state.get_account(acc_id)
-        if int(live.get("matches_played", 0) or 0) > 0:
-            return True
-        if int(live.get("active_matches", 0) or 0) > 0:
-            return True
-    return False
-
-
-def _retry_allowed(clan_id: str) -> bool:
-    now = time.time()
-    arr = _retry_counts.get(clan_id) or []
-    arr = [t for t in arr if now - t < _RETRY_WINDOW]
-    _retry_counts[clan_id] = arr
-    return len(arr) < _RETRY_MAX_PER_WINDOW
-
-
-async def _abort_and_retry_team(gid: str, team: dict, clan_id: str, region: str):
-    """Abort a stuck team and relaunch a fresh one."""
-    try:
-        accounts = team.get("accounts", [])
-        bot_state.log(f"[RETRY] Aborting stuck team {gid} ({clan_id}) — relaunching now", "warning")
-        try:
-            squad_pool.stop_squad(gid, accounts)
-        except Exception:
-            pass
-        for a in accounts:
-            uid_s = str(a.get("uid") or "")
-            acc_id = str(a.get("account_id") or "")
-            keys = {uid_s, acc_id,
-                    bot_state.auth_to_game_id.get(uid_s),
-                    bot_state.game_to_auth_id.get(acc_id)}
-            for k in keys:
-                if not k:
-                    continue
-                try:
-                    br_engine.cancel_matches_for_uid(k)
-                except Exception:
-                    pass
-                if k in bot_state.account_workers:
-                    task = bot_state.account_workers.pop(k)
-                    if not task.done():
-                        task.cancel()
-                bot_state.update_status(k, "OFFLINE", 0)
-        delete_team_file(gid)
-        _team_states.pop(gid, None)
-        _stuck_since.pop(gid, None)
-        _retry_logged.pop(gid, None)
-
-        if clan_id and str(clan_id).isdigit() and _retry_allowed(clan_id):
-            _retry_counts.setdefault(clan_id, []).append(time.time())
-            # Wait for any in-progress launch to finish before relaunching
-            for _ in range(40):
-                if not bot_state.creating:
-                    break
-                await asyncio.sleep(0.5)
-            if not bot_state.creating:
-                asyncio.create_task(_launch_team(clan_id, region, "generate", []))
-                bot_state.log(f"[RETRY] Relaunching fresh team for Guild {clan_id}", "success")
-            else:
-                bot_state.log(f"[RETRY] Could not relaunch {clan_id} — another launch in progress", "warning")
-        else:
-            bot_state.log(f"[RETRY] Retry limit reached or invalid clan_id for {gid}", "warning")
-    except Exception as e:
-        bot_state.log(f"[RETRY] Abort/retry error ({gid}): {e}", "error")
-    finally:
-        _retry_in_progress.discard(gid)
-
-
-async def _squad_retry_monitor():
-    """Background task — every 1s checks for stuck squads; retries 7s after stuck state seen."""
-    while True:
-        try:
-            await asyncio.sleep(1.0)
-            now = time.time()
-            for t in load_all_team_files():
-                gid = str(t.get("group_id", ""))
-                if not gid or gid in _retry_in_progress:
-                    continue
-                accounts = t.get("accounts", [])
-                if not accounts:
-                    continue
-                created = float(t.get("created_at", 0) or 0)
-                age = now - created
-                online = _team_online_count(accounts)
-                total = len(accounts)
-
-                # Clear stuck marker if team is now healthy
-                if online >= total or _team_has_started_match(accounts):
-                    _stuck_since.pop(gid, None)
-                    _retry_logged.pop(gid, None)
-                    continue
-
-                # Give bots time to connect initially
-                if age < 5.0:
-                    continue
-                if online == 0 and age < 15.0:
-                    continue
-
-                if gid not in _stuck_since:
-                    _stuck_since[gid] = now
-                    if now - _retry_logged.get(gid, 0) >= 8.0:
-                        bot_state.log(
-                            f"[RETRY] Team {gid} stuck ({online}/{total} online) — retry in 7s",
-                            "warning"
-                        )
-                        _retry_logged[gid] = now
-                    continue
-
-                if now - _stuck_since[gid] < 7.0:
-                    continue
-
-                # Stuck for 7s → abort + relaunch
-                _retry_in_progress.add(gid)
-                clan_id = str(t.get("clan_id") or "")
-                region = str(t.get("region") or "IND").upper()
-                asyncio.create_task(_abort_and_retry_team(gid, t, clan_id, region))
-        except asyncio.CancelledError:
-            return
-        except Exception as e:
-            bot_state.log(f"[RETRY] Monitor error: {e}", "error")
 
 
 # ==================== PROTOBUF & CRYPTO PRIMITIVES ====================
@@ -1535,7 +1654,7 @@ async def start_game_battle_royale(region: str, client_version: str, writer: asy
     bot_state.log(f"[SEARCH] BR Search Sent ({plen}B | Region: {reg})", "info")
 
 
-# ==================== CLAN / GUILD JOIN ====================
+# ==================== CLAN / GUILD JOIN & LEAVE ====================
 def _create_clan_payload(clan_id: str) -> Optional[bytes]:
     try:
         raw = encode_varint(0x08) + encode_varint(int(clan_id))
@@ -1580,6 +1699,29 @@ def _clan_error_text(raw: bytes) -> str:
         return ""
 
 
+async def leave_clan(jwt_token: str, region: str = "IND", server_url: Optional[str] = None, server_time: int = 0) -> bool:
+    """Try to leave current clan if an account is stuck in another clan."""
+    try:
+        reg = str(region or "IND").upper()
+        base = _normalize_server_url(server_url, reg)
+        host = base.replace("https://", "").replace("http://", "").split("/")[0]
+        hdrs = _build_clan_headers(jwt_token, host, server_time)
+        hc = _get_app_http_client()
+        for payload in (b"", encode_varint(0x08) + encode_varint(1)):
+            enc_payload = AES.new(AES_KEY, AES.MODE_CBC, AES_IV).encrypt(pad(payload, AES.block_size))
+            for endpoint in ("LeaveClan", "QuitClan"):
+                try:
+                    url = f"{base.rstrip('/')}/{endpoint}"
+                    resp = await hc.post(url, headers=hdrs, content=enc_payload, timeout=10.0)
+                    if resp.status_code == 200:
+                        return True
+                except Exception:
+                    continue
+        return False
+    except Exception:
+        return False
+
+
 async def join_clan(jwt_token: str, clan_id: str, region: str = "IND",
                     server_url: Optional[str] = None, server_time: int = 0) -> Tuple[bool, str]:
     try:
@@ -1605,13 +1747,15 @@ async def join_clan(jwt_token: str, clan_id: str, region: str = "IND",
                 try:
                     resp = await hc.post(url, headers=hdrs, content=payload, timeout=15.0)
                     body_err = _clan_error_text(resp.content)
-                    if resp.status_code == 200 and not any(k in body_err.upper() for k in ("BR_CLAN_", "NF_CLAN_", "ERR_")):
+                    up_err = body_err.upper()
+                    if "ALREADY_IN" in up_err or "ALREADY_APPLY" in up_err or "WAIT_APPLY" in up_err:
+                        bot_state.log(f"[CLAN OK] Guild {clan_id} already joined/requested", "success")
+                        return True, ""
+                    if resp.status_code == 200 and not any(k in up_err for k in ("BR_CLAN_", "NF_CLAN_", "ERR_")):
                         bot_state.log(f"[CLAN] Join Request Sent for Guild {clan_id} ({reg})", "success")
                         return True, ""
                     err_msg = body_err or f"HTTP {resp.status_code}"
                     last_err = err_msg
-                    if "ALREADY_IN" in err_msg.upper():
-                        return True, err_msg
                     if resp.status_code == 400 and _clan_is_permanent_err(err_msg):
                         return False, err_msg
                     if resp.status_code < 500:
@@ -1758,8 +1902,6 @@ async def build_match_startup_packets(token: str, udp_key: str, match_code: Any,
 async def play_game(server_ip_port: str, thunder: str, sharma: str, udp_key: str, match_code: Any,
                     account_id: Any, player_region: str, client_version: str,
                     key: bytes, iv: bytes, match_index: int, on_match_complete=None):
-    """Async UDP match session for Free Fire Battle Royale.
-    Handshake + startup packets + keepalive + anti-AFK + match finish detection + glory."""
     t0 = time.time()
     sock = None
     uid_str = str(account_id)
@@ -2099,7 +2241,6 @@ async def gl_get_login_data(payload: bytes, jwt_token: str, server_url: str, rel
 
 
 async def process_account_uid_pass(uid: str, password: str, region_override: Optional[str] = None) -> Optional[Any]:
-    """Full login for custom (user-provided) accounts."""
     try:
         cached = br_engine.cache_get(str(uid))
         if cached:
@@ -2109,7 +2250,6 @@ async def process_account_uid_pass(uid: str, password: str, region_override: Opt
 
     region = (region_override or "IND").upper()
 
-    # Check team files for existing tokens
     for t in load_all_team_files():
         for a in t.get("accounts", []):
             if str(a.get("uid")) == str(uid) and a.get("jwt_token"):
@@ -2132,7 +2272,7 @@ async def process_account_uid_pass(uid: str, password: str, region_override: Opt
                 return {
                     "uid": str(uid), "password": password,
                     "account_id": str(a.get("account_id") or uid),
-                    "nickname": a.get("name") or f"Bot_{str(uid)[-4:]}",
+                    "nickname": a.get("name") or _generate_xirus_name(),
                     "region": region,
                     "level": int(a.get("level", 2) or 2),
                     "exp": int(a.get("exp", 48) or 48),
@@ -2231,7 +2371,7 @@ async def process_account_uid_pass(uid: str, password: str, region_override: Opt
                 return v["data"]
             return v if v is not None else d
 
-        nickname = _gf(4) or f"Bot_{str(uid)[-4:]}"
+        nickname = _gf(4) or _generate_xirus_name()
         level = int(_gf(6, 1) or 1)
         exp = int(_gf(7, 0) or 0)
         likes = int(_gf(8, 0) or 0)
@@ -2434,6 +2574,30 @@ def _resolve_weekly_baseline(ch: dict, cur_t: int, cur_w: int) -> int:
     return 0
 
 
+async def _bg_sync_clan_once(cid: str, reg: str):
+    try:
+        await fetch_clan_info_live(cid, region=reg, force=True)
+    except Exception:
+        pass
+    finally:
+        _clan_sync_inflight.discard(cid)
+
+
+def _schedule_clan_sync_bg(cid: str, reg: str):
+    if not cid or not str(cid).isdigit():
+        return
+    if cid in _clan_sync_inflight:
+        return
+    cached = _clan_info_cache.get(cid)
+    if cached and (time.time() - cached.get("ts", 0)) < _CLAN_CACHE_TTL:
+        return
+    _clan_sync_inflight.add(cid)
+    try:
+        asyncio.create_task(_bg_sync_clan_once(cid, reg))
+    except Exception:
+        _clan_sync_inflight.discard(cid)
+
+
 async def fetch_clan_info_live(clan_id: str, region: str = "IND", force: bool = False) -> dict:
     cid = str(clan_id or "").strip()
     if not cid or not cid.isdigit():
@@ -2610,7 +2774,7 @@ async def fetch_clan_info_live(clan_id: str, region: str = "IND", force: bool = 
     return out
 
 
-# ==================== TEAM GLORY COMPUTATION ====================
+# ==================== TEAM GLORY COMPUTATION (FIXED) ====================
 def _bot_candidate_ids(acc: dict, live: Optional[dict] = None) -> List[str]:
     auid = str(acc.get("uid") or "").strip()
     aid = str(acc.get("account_id") or "").strip()
@@ -2687,6 +2851,12 @@ def _compute_guild_bots_metrics(cid: str, ch: dict, teams_for_cid: list) -> dict
             matched_id = next((c for c in cands if c in d_map or c in w_map or c in t_map), None)
             in_guild = matched_id is not None
 
+            mp_live = int(live.get("matches_played", live.get("matches", 0)) or 0)
+            start_mp = int(a.get("start_matches_played", 0) or 0)
+            mp_delta = max(0, mp_live - start_mp)
+            fallback_mp = _get_team_log_matches(gid) if mp_live == 0 else 0
+            effective_mp = max(mp_delta, fallback_mp)
+
             if in_guild:
                 matched_cnt += 1
                 det = d_map.get(matched_id) or {}
@@ -2701,17 +2871,19 @@ def _compute_guild_bots_metrics(cid: str, ch: dict, teams_for_cid: list) -> dict
                 base_w = int((base or {}).get("weekly") or 0)
                 base_t = int((base or {}).get("total") or 0)
                 if cur_w >= base_w and (cur_w > 0 or cur_t == 0):
-                    gain = cur_w - base_w
+                    clan_gain = cur_w - base_w
                 elif cur_t >= base_t:
-                    gain = cur_t - base_t
+                    clan_gain = cur_t - base_t
                 else:
-                    gain = cur_w
-                gain = max(0, int(gain))
+                    clan_gain = cur_w
+                clan_gain = max(0, int(clan_gain))
+                gain = max(clan_gain, effective_mp)
+                cur_glory = max(cur_glory, base_w + gain, base_t + gain)
             else:
                 cur_w = 0
                 cur_t = 0
-                cur_glory = 0
-                gain = 0
+                cur_glory = effective_mp
+                gain = effective_mp
 
             grp_glory += cur_glory
             grp_gained += gain
@@ -2749,19 +2921,19 @@ def _compute_guild_bots_metrics(cid: str, ch: dict, teams_for_cid: list) -> dict
 
 
 def _get_team_glory_data(gid: str, cid: str, accounts: list):
-    """Returns bots[], total_before, total_now, gained. Falls back to matches_played if clan data missing."""
+    """Per-bot glory with clan diff + matches_played fallback. Never 0 when matches played."""
     hist = _load_clan_history()
     ch = hist.get(cid, {})
     w_map = ch.get("member_glory", {}) or {}
     t_map = ch.get("member_total_glory", {}) or {}
     d_map = ch.get("member_details", {}) or {}
     baselines = (ch.get("group_bot_baselines", {}) or {}).get(gid, {}) or {}
+    team_log_matches = _get_team_log_matches(gid)
 
     bots = []
     total_before = 0
     total_now = 0
     total_gained = 0
-    any_clan_data = False
 
     for acc in accounts or []:
         auid = str(acc.get("uid", "")).strip()
@@ -2778,20 +2950,25 @@ def _get_team_glory_data(gid: str, cid: str, accounts: list):
         before_t = int((base or {}).get("total", 0) or 0)
         before = before_w if before_w > 0 else before_t
 
+        mp_live = int(live.get("matches_played", live.get("matches", 0)) or 0)
+        start_mp = int(acc.get("start_matches_played", 0) or 0)
+        mp_delta = max(0, mp_live - start_mp)
+        fallback_mp = team_log_matches if mp_live == 0 else 0
+        effective_mp = max(mp_delta, fallback_mp)
+
         if matched_id:
-            any_clan_data = True
             det = d_map.get(matched_id) or {}
             now_w = int(det.get("weekly_glory") if det.get("weekly_glory") is not None else (w_map.get(matched_id) or 0))
             now_t = int(det.get("total_glory") if det.get("total_glory") is not None else (t_map.get(matched_id) or 0))
+            clan_now = now_w if now_w > 0 else now_t
+            clan_gained = max(0, clan_now - before)
+            gained = max(clan_gained, effective_mp)
+            now = max(clan_now, before + gained)
         else:
-            now_w = 0
-            now_t = 0
-
-        now = now_w if now_w > 0 else now_t
-        gained = max(0, now - before)
+            gained = effective_mp
+            now = before + gained
 
         st = str(live.get("status", "CONNECTING")).upper()
-        mp = int(live.get("matches_played", live.get("matches", 0)) or 0)
         am = int(live.get("active_matches", 0) or 0)
 
         bots.append({
@@ -2800,7 +2977,8 @@ def _get_team_glory_data(gid: str, cid: str, accounts: list):
             "nickname": live.get("nickname") or acc.get("nickname") or acc.get("name") or f"Bot_{auid[-4:]}",
             "status": st,
             "active_matches": am,
-            "matches_played": mp,
+            "matches_played": mp_live,
+            "matches_delta": mp_delta,
             "before_glory": before,
             "now_glory": now,
             "gained_glory": gained,
@@ -2809,15 +2987,6 @@ def _get_team_glory_data(gid: str, cid: str, accounts: list):
         total_now += now
         total_gained += gained
 
-    # Fallback: if no clan data at all, use matches played as approximate gained
-    if not any_clan_data:
-        mp_sum = sum(int(b.get("matches_played", 0) or 0) for b in bots)
-        total_now = total_before + mp_sum
-        total_gained = mp_sum
-        for b in bots:
-            b["now_glory"] = b["before_glory"] + int(b.get("matches_played", 0) or 0)
-            b["gained_glory"] = int(b.get("matches_played", 0) or 0)
-
     return bots, total_before, total_now, total_gained
 
 
@@ -2825,6 +2994,8 @@ def _build_team_state(team_data: dict, team_slot: int) -> dict:
     gid = str(team_data.get("group_id", ""))
     cid = str(team_data.get("clan_id", ""))
     reg = str(team_data.get("region", "IND")).upper()
+
+    _schedule_clan_sync_bg(cid, reg)
 
     hist = _load_clan_history()
     ch = hist.get(cid, {})
@@ -2848,7 +3019,7 @@ def _build_team_state(team_data: dict, team_slot: int) -> dict:
         if st != "PAUSED":
             all_paused = False
         active_matches = max(active_matches, int(b.get("active_matches", 0) or 0))
-        matches_played = max(matches_played, int(b.get("matches_played", 0) or 0))
+        matches_played = max(matches_played, int(b.get("matches_delta", b.get("matches_played", 0)) or 0))
 
     if all_paused:
         status = "PAUSED"
@@ -2882,6 +3053,166 @@ def _build_team_state(team_data: dict, team_slot: int) -> dict:
     }
 
 
+# ==================== AUTO-RETRY (7s STUCK SQUAD REBUILD) ====================
+def _retry_allowed(clan_id: str) -> bool:
+    now = time.time()
+    arr = _retry_counts.get(clan_id) or []
+    arr = [t for t in arr if now - t < _RETRY_WINDOW]
+    _retry_counts[clan_id] = arr
+    return len(arr) < _RETRY_MAX_PER_WINDOW
+
+
+def _is_guild_already_running(clan_id: str, exclude_gid: str = "") -> bool:
+    for t in load_all_team_files():
+        gid = str(t.get("group_id") or "")
+        if gid == exclude_gid:
+            continue
+        if str(t.get("clan_id") or "") == str(clan_id):
+            return True
+    return False
+
+
+async def _abort_team_internal(gid: str, team: dict, clan_id: str, region: str) -> None:
+    accounts = team.get("accounts", [])
+    try:
+        if getattr(squad_pool, "_started", False):
+            squad_pool.stop_squad(gid, accounts)
+    except Exception:
+        pass
+    for a in accounts:
+        uid_s = str(a.get("uid") or "")
+        acc_id = str(a.get("account_id") or "")
+        keys = {uid_s, acc_id,
+                bot_state.auth_to_game_id.get(uid_s),
+                bot_state.game_to_auth_id.get(acc_id)}
+        for k in keys:
+            if not k:
+                continue
+            try:
+                br_engine.cancel_matches_for_uid(k)
+            except Exception:
+                pass
+            if k in bot_state.account_workers:
+                task = bot_state.account_workers.pop(k)
+                if not task.done():
+                    task.cancel()
+            bot_state.update_status(k, "OFFLINE", 0)
+    delete_team_file(gid)
+    _team_states.pop(gid, None)
+    _stuck_since.pop(gid, None)
+    _retry_logged.pop(gid, None)
+
+
+async def _abort_and_relaunch(gid: str, team: dict, clan_id: str, region: str, reason: str = "stuck"):
+    try:
+        bot_state.log(f"[AUTO-RETRY] Team {gid} (Guild {clan_id}) failed ({reason}) — rebuilding fresh group now", "warning")
+        await _abort_team_internal(gid, team, clan_id, region)
+        _retry_counts.setdefault(clan_id, []).append(time.time())
+        cfg = _last_launch_cfg.get(str(clan_id)) or {"region": region, "mode": "generate", "accounts_input": []}
+        mode = cfg.get("mode", "generate")
+        acc_input = cfg.get("accounts_input") if mode == "custom" else None
+        _retry_in_progress.add(gid)
+        await _launch_team(region, clan_id, mode=mode, accounts_input=acc_input, is_retry=True)
+    except Exception as e:
+        bot_state.log(f"[AUTO-RETRY] Relaunch error for {gid}: {e}", "error")
+    finally:
+        _retry_in_progress.discard(gid)
+        _pending_rebuild_clans.discard(str(clan_id))
+
+
+async def _delayed_rebuild_no_team(clan_id: str, region: str, reason: str):
+    cid = str(clan_id)
+    if cid in _pending_rebuild_clans or cid in _user_stopped_clans:
+        return
+    if not _retry_allowed(cid):
+        bot_state.log(f"[AUTO-RETRY] Retry limit reached for Guild {cid}", "warning")
+        return
+    _pending_rebuild_clans.add(cid)
+    try:
+        bot_state.log(f"[AUTO-RETRY] Guild {cid} launch failed ({reason}) — retrying in {int(RETRY_DELAY_SECONDS)}s...", "warning")
+        await asyncio.sleep(RETRY_DELAY_SECONDS)
+        if cid in _user_stopped_clans:
+            return
+        if _is_guild_already_running(cid):
+            return
+        cfg = _last_launch_cfg.get(cid) or {"region": region, "mode": "generate", "accounts_input": []}
+        _retry_counts.setdefault(cid, []).append(time.time())
+        await _launch_team(region, cid, mode=cfg.get("mode", "generate"),
+                           accounts_input=cfg.get("accounts_input") if cfg.get("mode") == "custom" else None,
+                           is_retry=True)
+    except Exception as e:
+        bot_state.log(f"[AUTO-RETRY] Delayed rebuild error for {cid}: {e}", "error")
+    finally:
+        _pending_rebuild_clans.discard(cid)
+
+
+def _schedule_retry_for_no_team(clan_id: str, region: str, reason: str):
+    cid = str(clan_id)
+    if cid in _pending_rebuild_clans or cid in _user_stopped_clans:
+        return
+    asyncio.create_task(_delayed_rebuild_no_team(cid, region, reason))
+
+
+async def _squad_retry_monitor():
+    """Every 0.5s: detect stuck squads (not 4/4 online, waiting full squad, worker stopped)
+    and rebuild fresh squad after 7s."""
+    while True:
+        try:
+            await asyncio.sleep(0.5)
+            _scan_unparsed_logs()
+            now = time.time()
+            for t in load_all_team_files():
+                gid = str(t.get("group_id", ""))
+                if not gid or gid in _retry_in_progress:
+                    continue
+                clan_id = str(t.get("clan_id") or "")
+                region = str(t.get("region") or "IND").upper()
+                if clan_id in _user_stopped_clans:
+                    continue
+                accounts = t.get("accounts", [])
+                if not accounts:
+                    continue
+                created = float(t.get("created_at", 0) or 0)
+                age = now - created
+                conn = _team_connected_count(accounts)
+                total = len(accounts)
+                has_active = _team_any_active_match(accounts)
+
+                if conn >= total:
+                    _stuck_since.pop(gid, None)
+                    _retry_logged.pop(gid, None)
+                    continue
+                if has_active:
+                    _stuck_since.pop(gid, None)
+                    continue
+                if age < STUCK_GRACE_SECONDS:
+                    continue
+                if conn == 0 and age < 15.0:
+                    continue
+
+                if gid not in _stuck_since:
+                    _stuck_since[gid] = now
+                    if now - _retry_logged.get(gid, 0) >= 6.0:
+                        bot_state.log(
+                            f"[AUTO-RETRY] Team {gid} stuck ({conn}/{total} online) — retry in {int(RETRY_DELAY_SECONDS)}s",
+                            "warning"
+                        )
+                        _retry_logged[gid] = now
+                    continue
+
+                if now - _stuck_since[gid] < RETRY_DELAY_SECONDS:
+                    continue
+
+                if not _retry_allowed(clan_id):
+                    continue
+                _retry_in_progress.add(gid)
+                asyncio.create_task(_abort_and_relaunch(gid, t, clan_id, region, reason=f"{conn}/{total} online"))
+        except asyncio.CancelledError:
+            return
+        except Exception as e:
+            bot_state.log(f"[AUTO-RETRY] Monitor error: {e}", "error")
+
+
 # ==================== ACCOUNT WORKER & SQUAD COORDINATION ====================
 async def run_account_worker(account_data: dict, auth_uid: str, region_override: Optional[str] = None,
                              clan_override: Optional[str] = None, group_id: str = "default"):
@@ -2891,7 +3222,7 @@ async def run_account_worker(account_data: dict, auth_uid: str, region_override:
 
     bot_state.register_account(
         uid=uid_str,
-        nickname=account_data.get("nickname", f"Bot_{uid_str[-4:]}"),
+        nickname=account_data.get("nickname", _generate_xirus_name()),
         region=region,
         level=account_data.get("level", 1),
         exp=account_data.get("exp", 0),
@@ -2899,12 +3230,6 @@ async def run_account_worker(account_data: dict, auth_uid: str, region_override:
         token=account_data.get("token"),
         auth_uid=auth_uid,
     )
-
-    clan_id = clan_override or os.environ.get("AUTO_JOIN_CLAN_ID", "")
-    if clan_id and account_data.get("token"):
-        asyncio.create_task(join_clan(account_data["token"], clan_id, region=region,
-                                      server_url=account_data.get("server_url"),
-                                      server_time=int(account_data.get("server_time") or time.time())))
 
     if group_id not in _team_states:
         _team_states[group_id] = {
@@ -3023,7 +3348,7 @@ async def run_account_worker(account_data: dict, auth_uid: str, region_override:
             writer.write(ka)
             await writer.drain()
 
-        bot_state.log(f"[GATEWAY] Connected: {uid_str} (IP: {rip}:{server_port})", "success")
+        bot_state.log(f"[ONLINE] {uid_str} CONNECTED (Lv.{account_data.get('level', 2)} · {region})", "success")
         bot_state.update_status(uid_str, "ONLINE")
 
         async def _keepalive_loop():
@@ -3093,7 +3418,6 @@ async def run_account_worker(account_data: dict, auth_uid: str, region_override:
 
             hex_data = data.hex()
 
-            # Handle Team Invite (CMD 0500)
             if hex_data.startswith("05") and len(data) > 10:
                 try:
                     if team_state["leader_uid"] != uid_str:
@@ -3110,7 +3434,6 @@ async def run_account_worker(account_data: dict, auth_uid: str, region_override:
                     pass
                 continue
 
-            # Handle Match Found (CMD 0300)
             if hex_data.startswith("0300") and len(data) >= 150:
                 bot_state.log(f"[MATCH FOUND] Gateway dispatched match to {uid_str}!", "success")
                 try:
@@ -3192,313 +3515,438 @@ async def account_loop_guest(uid: str, password: str, region_override: Optional[
             await asyncio.sleep(1.5)
 
 
-# ==================== LAUNCH TEAM (GENERATE + CUSTOM) ====================
-async def _launch_team(region: str, clan_id: str, mode: str = "generate", accounts_input: Optional[list] = None):
+# ==================== LAUNCH TEAM ====================
+async def _launch_team(region: str, clan_id: str, mode: str = "generate", accounts_input: Optional[list] = None, is_retry: bool = False):
     count = TEAM_BOTS
-    bot_state.creating = True
-    bot_state.create_progress = []
-    bot_state.create_meta = {
-        "active": True, "step": 1, "done": 0, "total": count,
-        "region": region, "clan_id": str(clan_id),
-        "started_at": time.time(),
-        "stage_text": f"Connecting to {region} guest service...",
-    }
+    async with _launch_lock:
+        bot_state.creating = True
+        bot_state.create_progress = []
+        bot_state.create_meta = {
+            "active": True, "step": 1, "done": 0, "total": count,
+            "region": region, "clan_id": str(clan_id),
+            "started_at": time.time(),
+            "stage_text": f"Connecting to {region} guest service...",
+        }
+        _last_launch_cfg[str(clan_id)] = {"region": region, "mode": mode, "accounts_input": accounts_input or []}
 
-    def _prog(s: str):
-        bot_state.create_progress.append(s)
-        bot_state.create_meta["stage_text"] = str(s)
-        low = str(s).lower()
-        if any(k in low for k in ("generated", "active guest", "account ", "saving", "token")):
-            bot_state.create_meta["step"] = max(2, bot_state.create_meta.get("step", 2))
-        m = re.search(r"(\d+)\s*/\s*(\d+)", str(s))
-        if m:
-            try:
-                bot_state.create_meta["done"] = min(count, int(m.group(1)))
-                bot_state.create_meta["step"] = 2
-            except Exception:
-                pass
-        bot_state.log(s, "info")
-
-    try:
-        accounts = []
-
-        if mode == "custom" and accounts_input:
-            _prog(f"[XIRUS] Authenticating {len(accounts_input)} custom accounts...")
-            for i, item in enumerate(accounts_input):
-                uid = str(item.get("uid", "")).strip()
-                pwd = str(item.get("password", "")).strip()
-                if not uid or not pwd:
-                    continue
-                bot_state.create_meta["done"] = i
-                _prog(f"[{i+1}/{len(accounts_input)}] Logging in UID {uid}...")
+        def _prog(s: str):
+            bot_state.create_progress.append(s)
+            bot_state.create_meta["stage_text"] = str(s)
+            low = str(s).lower()
+            if any(k in low for k in ("generated", "active guest", "account ", "saving", "token")):
+                bot_state.create_meta["step"] = max(2, bot_state.create_meta.get("step", 2))
+            m = re.search(r"(\d+)\s*/\s*(\d+)", str(s))
+            if m:
                 try:
-                    ad = await process_account_uid_pass(uid, pwd, region)
-                    if ad and ad != "BANNED":
-                        accounts.append({
-                            "uid": str(ad.get("uid")),
-                            "password": pwd,
-                            "account_id": str(ad.get("account_id", uid)),
-                            "name": ad.get("nickname", _generate_xirus_name()),
-                            "jwt_token": ad.get("token"),
-                            "server_url": ad.get("server_url"),
-                            "functional_addrs": ad.get("functional_addrs"),
-                            "informational_addrs": ad.get("informational_addrs"),
-                            "server_time": ad.get("server_time"),
-                            "aes_ak": ad.get("aes_ak"),
-                            "iv_i": ad.get("iv_i"),
-                            "level": ad.get("level", 2),
-                            "exp": ad.get("exp", 48),
-                            "access_token": ad.get("access_token", ""),
-                        })
-                    elif ad == "BANNED":
-                        _prog(f"[BANNED] {uid}")
-                    else:
-                        _prog(f"[ERR] Login failed for {uid}")
-                except Exception as e:
-                    _prog(f"[ERR] {uid}: {e}")
-            if not accounts:
-                _prog("[ERR] No accounts could be authenticated — aborting")
-                return
-        else:
-            _prog(f"[XIRUS] Generating {count} guest accounts for {region}...")
-            bot_state.create_meta["step"] = 2
-            loop = asyncio.get_running_loop()
-
-            # Generate styled guest names (xɪʀᴜꜱ⁴⁷ᴍᴏᴅᴢ⁹ format)
-            styled_names = [_generate_xirus_name() for _ in range(count)]
-            _prog(f"[XIRUS] Sample guest name: {styled_names[0]}")
-
-            async def _gen_one(styled_prefix, idx):
-                try:
-                    def _cb(msg):
-                        try:
-                            bot_state.create_progress.append(msg)
-                            bot_state.create_meta["stage_text"] = str(msg)
-                            bot_state.log(msg, "info")
-                        except Exception:
-                            pass
-                    res = await loop.run_in_executor(
-                        None,
-                        lambda p=styled_prefix: AccountGenerator.generate_batch(
-                            count=1, region=region, prefix=p,
-                            active_mode=True, callback=_cb
-                        )
-                    )
-                    return res or []
-                except Exception as e:
-                    _prog(f"[ERR] Bot {idx+1} gen failed: {e}")
-                    return []
-
-            gen_results = await asyncio.gather(
-                *(_gen_one(p, i) for i, p in enumerate(styled_names)),
-                return_exceptions=True
-            )
-            generated = []
-            for r in gen_results:
-                if isinstance(r, list):
-                    generated.extend(r)
-
-            if not generated:
-                # Fallback: single batch call
-                try:
-                    generated = await loop.run_in_executor(
-                        None,
-                        lambda: AccountGenerator.generate_batch(
-                            count=count, region=region, prefix="XIRUS",
-                            active_mode=True, callback=_prog
-                        )
-                    ) or []
-                except Exception as e:
-                    _prog(f"[ERR] Batch fallback failed: {e}")
-                    generated = []
-
-            if not generated:
-                _prog("[ERR] Account generation failed. Please try again.")
-                return
-
-            for i, a in enumerate(generated):
-                # Force styled name format
-                styled = styled_names[i] if i < len(styled_names) else _generate_xirus_name()
-                a["name"] = styled
-                accounts.append({
-                    "uid": str(a["uid"]),
-                    "password": str(a["password"]),
-                    "account_id": str(a.get("account_id", "")),
-                    "name": str(a.get("name", styled)),
-                    "jwt_token": str(a.get("jwt_token") or a.get("token") or ""),
-                    "server_url": _normalize_server_url(a.get("server_url"), region),
-                    "functional_addrs": str(a.get("functional_addrs") or ""),
-                    "informational_addrs": str(a.get("informational_addrs") or ""),
-                    "server_time": int(a.get("server_time") or time.time()),
-                    "aes_ak": a.get("aes_ak", ""),
-                    "iv_i": a.get("iv_i", ""),
-                    "level": int(a.get("level", 2) or 2),
-                    "exp": int(a.get("exp", 48) or 48),
-                    "access_token": a.get("access_token", ""),
-                })
-
-        bot_state.create_meta["done"] = len(accounts)
-        bot_state.create_meta["step"] = 3
-        bot_state.create_meta["stage_text"] = f"Preparing group for clan {clan_id}..."
-
-        gid = save_team_file(clan_id, region, accounts)
-        _prog(f"[XIRUS] Team saved: {gid} ({len(accounts)} bots)")
-
-        # Pre-seed session cache
-        pool_cached_entries = []
-        for a in accounts:
-            uid_s = str(a["uid"])
-            tok_val = a.get("jwt_token") or a.get("token")
-            if not tok_val:
-                continue
-            ak_val = a.get("aes_ak")
-            if isinstance(ak_val, str) and ak_val:
-                try:
-                    ak_val = bytes.fromhex(ak_val)
-                except Exception:
-                    ak_val = AES_KEY
-            elif not isinstance(ak_val, (bytes, bytearray)):
-                ak_val = AES_KEY
-            iv_val = a.get("iv_i")
-            if isinstance(iv_val, str) and iv_val:
-                try:
-                    iv_val = bytes.fromhex(iv_val)
-                except Exception:
-                    iv_val = AES_IV
-            elif not isinstance(iv_val, (bytes, bytearray)):
-                iv_val = AES_IV
-            st_val = int(a.get("server_time") or time.time())
-            entry = {
-                "uid": uid_s,
-                "password": str(a["password"]),
-                "account_id": str(a.get("account_id") or uid_s),
-                "nickname": str(a.get("name") or a.get("nickname") or _generate_xirus_name()),
-                "region": region,
-                "level": int(a.get("level", 2) or 2),
-                "exp": int(a.get("exp", 48) or 48),
-                "likes": 0,
-                "token": tok_val,
-                "server_url": _normalize_server_url(a.get("server_url"), region),
-                "functional_addrs": a.get("functional_addrs") or ("" if str(region).upper() == "IND" else "202.81.106.94:39698"),
-                "informational_addrs": a.get("informational_addrs") or ("" if str(region).upper() == "IND" else "202.81.106.13:39800"),
-                "access_token": a.get("access_token"),
-                "auth_type": "guest",
-                "auth_uid": uid_s,
-                "auth_password": str(a["password"]),
-                "release_version": "OB56",
-                "client_version": "1.135.2",
-                "aes_ak": ak_val, "iv_i": iv_val,
-                "server_time": st_val,
-            }
-            try:
-                _existing_c = br_engine.cache_get(uid_s) or {}
-            except Exception:
-                _existing_c = {}
-            if not entry.get("access_token") and isinstance(_existing_c, dict) and _existing_c.get("access_token"):
-                entry["access_token"] = _existing_c["access_token"]
-            if entry.get("access_token"):
-                try:
-                    br_engine.cache_set(uid_s, entry)
+                    bot_state.create_meta["done"] = min(count, int(m.group(1)))
+                    bot_state.create_meta["step"] = 2
                 except Exception:
                     pass
-                pool_cached_entries.append(entry)
+            bot_state.log(s, "info")
 
-        # Clan pre-join (helps glory tracking)
-        cid_str = str(clan_id or "").strip()
+        try:
+            accounts = []
 
-        async def _run_pre_join_phase():
-            if not (cid_str and cid_str.isdigit()):
-                return
-            bot_state.guild_join_feedback[cid_str] = {"ok": 0, "fail": 0, "errors": [], "updated_at": time.time()}
-            _prog(f"[CLAN] Joining Guild {cid_str} ({region}) for {len(accounts)} bots...")
-
-            async def _pre_join_account(idx_b, acc):
-                uid_s = str(acc["uid"])
-                tok_val = acc.get("jwt_token") or acc.get("token")
-                if not tok_val:
+            if mode == "custom" and accounts_input:
+                _prog(f"[XIRUS] Authenticating {len(accounts_input)} custom accounts...")
+                for i, item in enumerate(accounts_input):
+                    uid = str(item.get("uid", "")).strip()
+                    pwd = str(item.get("password", "")).strip()
+                    if not uid or not pwd:
+                        continue
+                    bot_state.create_meta["done"] = i
+                    _prog(f"[{i+1}/{len(accounts_input)}] Logging in UID {uid}...")
+                    try:
+                        ad = await process_account_uid_pass(uid, pwd, region)
+                        if ad and ad != "BANNED":
+                            accounts.append({
+                                "uid": str(ad.get("uid")),
+                                "password": pwd,
+                                "account_id": str(ad.get("account_id", uid)),
+                                "name": ad.get("nickname", _generate_xirus_name()),
+                                "jwt_token": ad.get("token"),
+                                "server_url": ad.get("server_url"),
+                                "functional_addrs": ad.get("functional_addrs") or "202.81.106.94:39698",
+                                "informational_addrs": ad.get("informational_addrs") or "202.81.106.13:39800",
+                                "server_time": ad.get("server_time"),
+                                "aes_ak": ad.get("aes_ak"),
+                                "iv_i": ad.get("iv_i"),
+                                "level": ad.get("level", 2),
+                                "exp": ad.get("exp", 48),
+                                "access_token": ad.get("access_token", ""),
+                            })
+                        elif ad == "BANNED":
+                            _prog(f"[BANNED] {uid}")
+                        else:
+                            _prog(f"[ERR] Login failed for {uid}")
+                    except Exception as e:
+                        _prog(f"[ERR] {uid}: {e}")
+                if not accounts:
+                    _prog("[ERR] No accounts could be authenticated — retry in 7s")
+                    _schedule_retry_for_no_team(clan_id, region, "custom login failed")
                     return
-                await asyncio.sleep(idx_b * 0.35)
-                ok_j, err_j = await join_clan(
-                    tok_val, cid_str, region=region,
-                    server_url=acc.get("server_url"),
-                    server_time=int(acc.get("server_time") or time.time()),
-                )
-                if not ok_j and not _clan_is_permanent_err(err_j):
-                    await asyncio.sleep(1.2)
+            else:
+                _prog(f"[XIRUS] Generating {count} guest accounts for {region}...")
+                bot_state.create_meta["step"] = 2
+                loop = asyncio.get_running_loop()
+                styled_names = [_generate_xirus_name() for _ in range(count)]
+                _prog(f"[XIRUS] Sample guest name: {styled_names[0]}")
+
+                async def _gen_batch(n_gen, prefix_list):
+                    async def _gen_one(styled_prefix, idx):
+                        try:
+                            def _cb(msg):
+                                try:
+                                    bot_state.create_progress.append(msg)
+                                    bot_state.create_meta["stage_text"] = str(msg)
+                                    bot_state.log(msg, "info")
+                                except Exception:
+                                    pass
+                            res = await loop.run_in_executor(
+                                None,
+                                lambda p=styled_prefix: AccountGenerator.generate_batch(
+                                    count=1, region=region, prefix=p,
+                                    active_mode=True, callback=_cb
+                                )
+                            )
+                            return res or []
+                        except Exception as e:
+                            _prog(f"[ERR] Bot {idx+1} gen failed: {e}")
+                            return []
+
+                    results = await asyncio.gather(
+                        *(_gen_one(p, i) for i, p in enumerate(prefix_list[:n_gen])),
+                        return_exceptions=True
+                    )
+                    out = []
+                    for r in results:
+                        if isinstance(r, list):
+                            out.extend(r)
+                    return out
+
+                generated = await _gen_batch(count, styled_names)
+                valid = []
+                seen_uids = set()
+                for a in generated:
+                    uid_a = str(a.get("uid") or "").strip()
+                    tok_a = a.get("jwt_token") or a.get("token")
+                    if uid_a and tok_a and uid_a not in seen_uids:
+                        seen_uids.add(uid_a)
+                        valid.append(a)
+
+                # Try to fill missing up to 4
+                for _round in range(3):
+                    missing = count - len(valid)
+                    if missing <= 0:
+                        break
+                    _prog(f"[XIRUS] Generating {missing} extra valid accounts...")
+                    extra_prefixes = [_generate_xirus_name() for _ in range(missing)]
+                    extra = await _gen_batch(missing, extra_prefixes)
+                    for a in extra:
+                        uid_a = str(a.get("uid") or "").strip()
+                        tok_a = a.get("jwt_token") or a.get("token")
+                        if uid_a and tok_a and uid_a not in seen_uids:
+                            seen_uids.add(uid_a)
+                            valid.append(a)
+                            if len(valid) >= count:
+                                break
+
+                if not valid:
+                    _prog("[ERR] Account generation failed — retry in 7s")
+                    _schedule_retry_for_no_team(clan_id, region, "generation failed")
+                    return
+
+                for i, a in enumerate(valid[:count]):
+                    styled = _generate_xirus_name()
+                    a["name"] = styled
+                    accounts.append({
+                        "uid": str(a["uid"]),
+                        "password": str(a["password"]),
+                        "account_id": str(a.get("account_id", "")),
+                        "name": str(a.get("name", styled)),
+                        "jwt_token": str(a.get("jwt_token") or a.get("token") or ""),
+                        "server_url": _normalize_server_url(a.get("server_url"), region),
+                        "functional_addrs": str(a.get("functional_addrs") or "202.81.106.94:39698"),
+                        "informational_addrs": str(a.get("informational_addrs") or "202.81.106.13:39800"),
+                        "server_time": int(a.get("server_time") or time.time()),
+                        "aes_ak": a.get("aes_ak", ""),
+                        "iv_i": a.get("iv_i", ""),
+                        "level": int(a.get("level", 2) or 2),
+                        "exp": int(a.get("exp", 48) or 48),
+                        "access_token": a.get("access_token", ""),
+                    })
+
+            # Store start_matches_played for delta glory tracking (for custom/reused accounts)
+            for a in accounts:
+                u = str(a.get("uid") or "")
+                live = bot_state.get_account(u)
+                a["start_matches_played"] = int(live.get("matches_played", 0) or 0) if live else 0
+
+            bot_state.create_meta["done"] = len(accounts)
+            bot_state.create_meta["step"] = 3
+            bot_state.create_meta["stage_text"] = f"Preparing group for clan {clan_id}..."
+
+            # Pre-join clan BEFORE saving team (avoid worker duplicate join error)
+            cid_str = str(clan_id or "").strip()
+            joined_ok_flags = []
+            if cid_str and cid_str.isdigit():
+                bot_state.guild_join_feedback[cid_str] = {"ok": 0, "fail": 0, "errors": [], "updated_at": time.time()}
+                _prog(f"[CLAN] Joining Guild {cid_str} ({region}) for {len(accounts)} bots...")
+
+                async def _pre_join_one(idx_b, acc):
+                    uid_s = str(acc["uid"])
+                    tok_val = acc.get("jwt_token") or acc.get("token")
+                    if not tok_val:
+                        return False
+                    await asyncio.sleep(idx_b * 0.3)
                     ok_j, err_j = await join_clan(
                         tok_val, cid_str, region=region,
                         server_url=acc.get("server_url"),
                         server_time=int(acc.get("server_time") or time.time()),
                     )
-                if ok_j:
-                    bot_state.record_join_feedback(cid_str, True)
-                    _prog(f"   [CLAN OK] {uid_s} joined / requested Guild {cid_str}")
-                else:
-                    err_clean = str(err_j or "").strip()
-                    bot_state.record_join_feedback(cid_str, False, err_clean)
-                    _prog(f"   [CLAN WARN] {uid_s} -> {err_clean or 'will retry in worker'}")
+                    if ok_j:
+                        return True
+                    err_up = str(err_j or "").upper()
+                    if "ALREADY_IN" in err_up or "ALREADY_APPLY" in err_up:
+                        return True
+                    # If stuck in another clan, try leaving then join again
+                    if "OTHER_CLAN" in err_up or not ok_j:
+                        _prog(f"   [CLAN] Trying leave+rejoin for {uid_s}...")
+                        try:
+                            await leave_clan(tok_val, region=region,
+                                             server_url=acc.get("server_url"),
+                                             server_time=int(acc.get("server_time") or time.time()))
+                        except Exception:
+                            pass
+                        await asyncio.sleep(0.4)
+                        ok2, err2 = await join_clan(
+                            tok_val, cid_str, region=region,
+                            server_url=acc.get("server_url"),
+                            server_time=int(acc.get("server_time") or time.time()),
+                        )
+                        if ok2:
+                            return True
+                        bot_state.record_join_feedback(cid_str, False, str(err2 or err_j or ""))
+                        _prog(f"   [CLAN WARN] {uid_s} -> {err2 or err_j}")
+                        return False
+                    return False
 
-            await asyncio.gather(*(_pre_join_account(idx_b, a) for idx_b, a in enumerate(accounts)),
-                                 return_exceptions=True)
+                results = await asyncio.gather(*[_pre_join_one(i, a) for i, a in enumerate(accounts)], return_exceptions=True)
+                joined_ok_flags = [bool(r) for r in results]
 
-        await asyncio.gather(_run_pre_join_phase(), return_exceptions=True)
+                # In generate mode, replace accounts that failed clan join (e.g., stuck in another clan)
+                if mode != "custom":
+                    for i, ok_flag in enumerate(joined_ok_flags):
+                        if not ok_flag:
+                            uid_bad = accounts[i].get("uid")
+                            _prog(f"   [CLAN] Replacing account {uid_bad} (could not join guild)")
+                            accounts[i]["_bad_join"] = True
+                    if any(a.get("_bad_join") for a in accounts):
+                        bad_count = sum(1 for a in accounts if a.get("_bad_join"))
+                        _prog(f"[XIRUS] Regenerating {bad_count} replacement account(s)...")
+                        # Generate replacements
+                        repl_prefixes = [_generate_xirus_name() for _ in range(bad_count)]
+                        loop = asyncio.get_running_loop()
+                        repl_gen = []
+                        for p in repl_prefixes:
+                            try:
+                                res = await loop.run_in_executor(
+                                    None,
+                                    lambda pp=p: AccountGenerator.generate_batch(
+                                        count=1, region=region, prefix=pp, active_mode=True, callback=_prog
+                                    )
+                                )
+                                if res:
+                                    repl_gen.extend(res)
+                            except Exception:
+                                pass
+                        new_good = []
+                        for a in repl_gen:
+                            uid_a = str(a.get("uid") or "").strip()
+                            tok_a = a.get("jwt_token") or a.get("token")
+                            if not uid_a or not tok_a:
+                                continue
+                            styled = _generate_xirus_name()
+                            a["name"] = styled
+                            acc_obj = {
+                                "uid": str(a["uid"]),
+                                "password": str(a["password"]),
+                                "account_id": str(a.get("account_id", "")),
+                                "name": str(a.get("name", styled)),
+                                "jwt_token": str(a.get("jwt_token") or a.get("token") or ""),
+                                "server_url": _normalize_server_url(a.get("server_url"), region),
+                                "functional_addrs": str(a.get("functional_addrs") or "202.81.106.94:39698"),
+                                "informational_addrs": str(a.get("informational_addrs") or "202.81.106.13:39800"),
+                                "server_time": int(a.get("server_time") or time.time()),
+                                "aes_ak": a.get("aes_ak", ""),
+                                "iv_i": a.get("iv_i", ""),
+                                "level": int(a.get("level", 2) or 2),
+                                "exp": int(a.get("exp", 48) or 48),
+                                "access_token": a.get("access_token", ""),
+                                "start_matches_played": 0,
+                            }
+                            # Pre-join replacement
+                            try:
+                                ok_r, err_r = await join_clan(
+                                    acc_obj["jwt_token"], cid_str, region=region,
+                                    server_url=acc_obj["server_url"],
+                                    server_time=acc_obj["server_time"],
+                                )
+                            except Exception:
+                                ok_r, err_r = False, "exception"
+                            if ok_r:
+                                new_good.append(acc_obj)
+                                bot_state.record_join_feedback(cid_str, True)
+                                _prog(f"   [CLAN OK] Replacement {acc_obj['uid']} joined Guild {cid_str}")
+                            if len(new_good) >= bad_count:
+                                break
+                        # Replace bad accounts
+                        new_accounts = []
+                        repl_idx = 0
+                        for a in accounts:
+                            if a.get("_bad_join"):
+                                if repl_idx < len(new_good):
+                                    new_accounts.append(new_good[repl_idx])
+                                    repl_idx += 1
+                            else:
+                                a.pop("_bad_join", None)
+                                new_accounts.append(a)
+                        accounts = new_accounts
 
-        # Launch workers
-        _prog(f"[XIRUS] Launching {len(accounts)} BR Glory bot workers...")
-        pool_accounts = []
-        for i, a in enumerate(accounts):
-            uid_s = str(a["uid"])
-            acc_id_s = str(a.get("account_id") or uid_s)
-            nick_s = str(a.get("name") or a.get("nickname") or f"Bot_{uid_s[-4:]}")
-            lvl_i = int(a.get("level", 2) or 2)
-            exp_i = int(a.get("exp", 48) or 48)
-            tok_s = a.get("jwt_token") or a.get("token")
-            bot_state.register_account(
-                uid=acc_id_s, nickname=nick_s, region=region,
-                level=lvl_i, exp=exp_i, likes=0, token=tok_s,
-                auth_uid=uid_s, group_id=gid, clan_id=str(clan_id),
-            )
-            bot_state.update_status(acc_id_s, "CONNECTING", 0)
-            pool_accounts.append({
-                "uid": uid_s, "account_id": acc_id_s,
-                "password": str(a["password"]), "nickname": nick_s,
-                "level": lvl_i, "exp": exp_i, "token": tok_s,
-            })
-            if not getattr(squad_pool, "_started", False):
-                task = asyncio.create_task(br_engine.account_loop_guest(
-                    uid_s, a["password"],
-                    region_override=region, clan_override=clan_id,
-                    group_id=gid
-                ))
-                bot_state.account_workers[uid_s] = task
-                _prog(f"   [OK] Bot worker {i+1}/{len(accounts)} active (UID: {a['uid']})")
+            if mode != "custom" and len(accounts) < count:
+                _prog(f"[ERR] Incomplete squad ({len(accounts)}/{count}) — retry in 7s")
+                _schedule_retry_for_no_team(clan_id, region, "incomplete squad")
+                return
 
-        if getattr(squad_pool, "_started", False) and pool_accounts:
-            try:
-                wid = squad_pool.start_squad(gid, str(clan_id), region, pool_accounts, pool_cached_entries)
-                _prog(f"   [OK] Squad #{gid} ({len(pool_accounts)} bots) assigned to CPU core worker #{wid}")
-            except Exception as e:
-                _prog(f"   [WARN] Pool start failed: {e}")
+            gid = save_team_file(clan_id, region, accounts)
+            _prog(f"[XIRUS] Team saved: {gid} ({len(accounts)} bots)")
 
-        bot_state.create_meta["stage_text"] = f"Group ready · {len(accounts)}/{count} bots live!"
-        bot_state.record_launch(str(clan_id), len(accounts), region)
-        _prog(f"[READY] All {len(accounts)} XIRUS BR Rank Glory bots active & matchmaking!")
+            # Pre-seed token cache
+            pool_cached_entries = []
+            for a in accounts:
+                uid_s = str(a["uid"])
+                tok_val = a.get("jwt_token") or a.get("token")
+                if not tok_val:
+                    continue
+                ak_val = a.get("aes_ak")
+                if isinstance(ak_val, str) and ak_val:
+                    try:
+                        ak_val = bytes.fromhex(ak_val)
+                    except Exception:
+                        ak_val = AES_KEY
+                elif not isinstance(ak_val, (bytes, bytearray)):
+                    ak_val = AES_KEY
+                iv_val = a.get("iv_i")
+                if isinstance(iv_val, str) and iv_val:
+                    try:
+                        iv_val = bytes.fromhex(iv_val)
+                    except Exception:
+                        iv_val = AES_IV
+                elif not isinstance(iv_val, (bytes, bytearray)):
+                    iv_val = AES_IV
+                st_val = int(a.get("server_time") or time.time())
+                entry = {
+                    "uid": uid_s,
+                    "password": str(a["password"]),
+                    "account_id": str(a.get("account_id") or uid_s),
+                    "nickname": str(a.get("name") or a.get("nickname") or _generate_xirus_name()),
+                    "region": region,
+                    "level": int(a.get("level", 2) or 2),
+                    "exp": int(a.get("exp", 48) or 48),
+                    "likes": 0,
+                    "token": tok_val,
+                    "server_url": _normalize_server_url(a.get("server_url"), region),
+                    "functional_addrs": a.get("functional_addrs") or "202.81.106.94:39698",
+                    "informational_addrs": a.get("informational_addrs") or "202.81.106.13:39800",
+                    "access_token": a.get("access_token", ""),
+                    "auth_type": "guest",
+                    "auth_uid": uid_s,
+                    "auth_password": str(a["password"]),
+                    "release_version": "OB56",
+                    "client_version": "1.135.2",
+                    "aes_ak": ak_val, "iv_i": iv_val,
+                    "server_time": st_val,
+                }
+                try:
+                    _existing_c = br_engine.cache_get(uid_s) or {}
+                except Exception:
+                    _existing_c = {}
+                if not entry.get("access_token") and isinstance(_existing_c, dict) and _existing_c.get("access_token"):
+                    entry["access_token"] = _existing_c["access_token"]
+                if entry.get("access_token"):
+                    try:
+                        br_engine.cache_set(uid_s, entry)
+                    except Exception:
+                        pass
+                pool_cached_entries.append(entry)
 
-        if cid_str and cid_str.isdigit():
-            try:
-                asyncio.create_task(fetch_clan_info_live(cid_str, region=region, force=True))
-            except Exception:
-                pass
-        return accounts
+            # Launch workers
+            _prog(f"[XIRUS] Launching {len(accounts)} BR Glory bot workers...")
+            pool_accounts = []
+            for i, a in enumerate(accounts):
+                uid_s = str(a["uid"])
+                acc_id_s = str(a.get("account_id") or uid_s)
+                nick_s = str(a.get("name") or a.get("nickname") or _generate_xirus_name())
+                lvl_i = int(a.get("level", 2) or 2)
+                exp_i = int(a.get("exp", 48) or 48)
+                tok_s = a.get("jwt_token") or a.get("token")
+                bot_state.register_account(
+                    uid=acc_id_s, nickname=nick_s, region=region,
+                    level=lvl_i, exp=exp_i, likes=0, token=tok_s,
+                    auth_uid=uid_s, group_id=gid, clan_id=str(clan_id),
+                )
+                bot_state.update_status(acc_id_s, "CONNECTING", 0)
+                pool_accounts.append({
+                    "uid": uid_s, "account_id": acc_id_s,
+                    "password": str(a["password"]), "nickname": nick_s,
+                    "level": lvl_i, "exp": exp_i, "token": tok_s,
+                })
+                if not getattr(squad_pool, "_started", False):
+                    task = asyncio.create_task(br_engine.account_loop_guest(
+                        uid_s, a["password"],
+                        region_override=region, clan_override="",
+                        group_id=gid
+                    ))
+                    bot_state.account_workers[uid_s] = task
+                    _prog(f"   [OK] Bot worker {i+1}/{len(accounts)} active (UID: {a['uid']})")
 
-    except Exception as e:
-        _prog(f"[ERR] Error during squad creation: {e}")
-        traceback.print_exc()
-        return []
-    finally:
-        bot_state.creating = False
-        bot_state.create_meta["active"] = False
-        bot_state.create_meta["clan_id"] = ""
+            if getattr(squad_pool, "_started", False) and pool_accounts:
+                try:
+                    # Pass empty clan_id to avoid duplicate join (already pre-joined above)
+                    wid = squad_pool.start_squad(gid, "", region, pool_accounts, pool_cached_entries)
+                    _prog(f"   [OK] Squad #{gid} ({len(pool_accounts)} bots) assigned to CPU core worker #{wid}")
+                except Exception as e:
+                    _prog(f"   [WARN] Pool start failed: {e} — fallback to direct workers")
+                    for a in accounts:
+                        uid_s = str(a["uid"])
+                        task = asyncio.create_task(br_engine.account_loop_guest(
+                            uid_s, a["password"],
+                            region_override=region, clan_override="",
+                            group_id=gid
+                        ))
+                        bot_state.account_workers[uid_s] = task
+
+            bot_state.create_meta["stage_text"] = f"Group ready · {len(accounts)}/{count} bots live!"
+            bot_state.record_launch(str(clan_id), len(accounts), region)
+            _prog(f"[READY] All {len(accounts)} XIRUS BR Rank Glory bots active & matchmaking!")
+
+            if cid_str and cid_str.isdigit():
+                try:
+                    asyncio.create_task(fetch_clan_info_live(cid_str, region=region, force=True))
+                except Exception:
+                    pass
+            return accounts
+
+        except Exception as e:
+            _prog(f"[ERR] Error during squad creation: {e}")
+            traceback.print_exc()
+            if mode != "custom":
+                _schedule_retry_for_no_team(clan_id, region, f"exception: {e}")
+            return []
+        finally:
+            bot_state.creating = False
+            bot_state.create_meta["active"] = False
+            bot_state.create_meta["clan_id"] = ""
 
 
 # ==================== WEB HANDLERS ====================
@@ -3518,20 +3966,36 @@ async def api_ping(request):
 
 
 async def api_state(request):
-    """Main polling endpoint for index.html."""
+    _scan_unparsed_logs()
     teams_raw = load_all_team_files()
     teams = []
-    total_gained = 0
+    team_total_gained = 0
+    derived_matches = 0
     for idx, t in enumerate(teams_raw):
         try:
             ts = _build_team_state(t, idx + 1)
             teams.append(ts)
-            total_gained += int(ts.get("gained_glory", 0) or 0)
+            team_total_gained += int(ts.get("gained_glory", 0) or 0)
+            derived_matches += int(ts.get("matches_played", 0) or 0)
         except Exception as e:
             bot_state.log(f"[STATE] Team build error: {e}", "error")
 
-    # If no team-level glory yet, fall back to match-based total
-    summary_gained = total_gained if total_gained > 0 else bot_state.total_gained_glory
+    file_glory = _read_glory_file()
+    global_diff = max(0, file_glory - int(bot_state.started_glory or 0))
+    log_fallback = bot_state.parsed_match_closed if (team_total_gained == 0 and bot_state.parsed_glory_gained == 0) else 0
+    summary_gained = max(
+        team_total_gained,
+        int(bot_state.total_gained_glory or 0),
+        int(bot_state.parsed_glory_gained or 0),
+        global_diff,
+        log_fallback
+    )
+
+    total_matches_val = max(
+        int(bot_state.total_matches or 0),
+        int(bot_state.parsed_match_closed or 0),
+        derived_matches
+    )
 
     return aiohttp.web.json_response({
         "ok": True,
@@ -3549,14 +4013,13 @@ async def api_state(request):
             if not a.get("is_paused") and any(k in str(a.get("status", "")).upper()
                                               for k in ("ONLINE", "IN_MATCH", "SEARCHING", "IN_TEAM", "CONNECTING", "JOINING"))
         ),
-        "total_matches": bot_state.total_matches,
+        "total_matches": total_matches_val,
         "total_matches_started": bot_state.matches_started,
         "total_active_matches": sum(int(a.get("active_matches", 0) or 0) for a in bot_state.accounts.values()),
     })
 
 
 async def api_launch(request):
-    """Launch a new team. Supports generate + custom modes."""
     try:
         body = await request.json()
     except Exception:
@@ -3587,6 +4050,8 @@ async def api_launch(request):
             if not isinstance(item, dict) or not item.get("uid") or not item.get("password"):
                 return aiohttp.web.json_response({"ok": False, "error": "Each account needs uid and password"})
 
+    _user_stopped_clans.discard(str(guild_id))
+    _stuck_since.pop(str(guild_id), None)
     asyncio.create_task(_launch_team(region, guild_id, mode, accounts_input))
     return aiohttp.web.json_response({
         "ok": True,
@@ -3595,7 +4060,6 @@ async def api_launch(request):
 
 
 async def api_team_action(request):
-    """Pause / resume / restart / stop / sync actions on a team."""
     try:
         body = await request.json()
     except Exception:
@@ -3621,30 +4085,10 @@ async def api_team_action(request):
 
     try:
         if action == "stop":
-            try:
-                squad_pool.stop_squad(group_id, accounts)
-            except Exception:
-                pass
-            for a in accounts:
-                uid_s = str(a.get("uid") or "")
-                acc_id = str(a.get("account_id") or "")
-                for k in {uid_s, acc_id,
-                          bot_state.auth_to_game_id.get(uid_s),
-                          bot_state.game_to_auth_id.get(acc_id)}:
-                    if not k:
-                        continue
-                    try:
-                        br_engine.cancel_matches_for_uid(k)
-                    except Exception:
-                        pass
-                    if k in bot_state.account_workers:
-                        task = bot_state.account_workers.pop(k)
-                        if not task.done():
-                            task.cancel()
-                    bot_state.update_status(k, "OFFLINE", 0)
-            delete_team_file(group_id)
-            _team_states.pop(group_id, None)
+            _user_stopped_clans.add(str(clan_id))
             _stuck_since.pop(group_id, None)
+            _retry_in_progress.discard(group_id)
+            await _abort_team_internal(group_id, target, clan_id, region)
             bot_state.log(f"[TEAM {group_id}] Stopped and removed", "success")
             return aiohttp.web.json_response({"ok": True})
 
@@ -3664,6 +4108,8 @@ async def api_team_action(request):
                         except Exception:
                             pass
             update_team_file(group_id, is_paused=new_state)
+            if new_state:
+                _stuck_since.pop(group_id, None)
             bot_state.log(f"[TEAM {group_id}] {'Paused' if new_state else 'Resumed'}", "info")
             return aiohttp.web.json_response({"ok": True, "is_paused": new_state})
 
@@ -3695,7 +4141,7 @@ async def api_team_action(request):
                     pool_accs.append({
                         "uid": uid_s, "account_id": acc_id or uid_s,
                         "password": pwd,
-                        "nickname": str(a.get("nickname") or a.get("name") or f"Bot_{uid_s[-4:]}"),
+                        "nickname": str(a.get("nickname") or a.get("name") or _generate_xirus_name()),
                         "level": int(a.get("level", 2) or 2),
                         "exp": int(a.get("exp", 48) or 48),
                         "token": a.get("jwt_token") or a.get("token"),
@@ -3703,7 +4149,7 @@ async def api_team_action(request):
                     bot_state.update_status(resolved, "CONNECTING", 0)
             if getattr(squad_pool, "_started", False) and pool_accs:
                 try:
-                    squad_pool.restart_squad(group_id, clan_id, region, pool_accs)
+                    squad_pool.restart_squad(group_id, "", region, pool_accs)
                 except Exception as e:
                     bot_state.log(f"[TEAM {group_id}] Restart via pool failed: {e}", "warning")
                     for a in accounts:
@@ -3712,7 +4158,7 @@ async def api_team_action(request):
                         if uid_s and pwd:
                             task = asyncio.create_task(br_engine.account_loop_guest(
                                 uid_s, pwd, region_override=region,
-                                clan_override=clan_id, group_id=group_id
+                                clan_override="", group_id=group_id
                             ))
                             bot_state.account_workers[uid_s] = task
             else:
@@ -3722,9 +4168,10 @@ async def api_team_action(request):
                     if uid_s and pwd:
                         task = asyncio.create_task(br_engine.account_loop_guest(
                             uid_s, pwd, region_override=region,
-                            clan_override=clan_id, group_id=group_id
+                            clan_override="", group_id=group_id
                         ))
                         bot_state.account_workers[uid_s] = task
+            _stuck_since.pop(group_id, None)
             bot_state.log(f"[TEAM {group_id}] Restarted", "success")
             return aiohttp.web.json_response({"ok": True})
 
@@ -3761,7 +4208,6 @@ async def api_progress(request):
 
 
 async def api_stats(request):
-    """Compat stats endpoint."""
     accs = list(bot_state.accounts.values())
     online = sum(
         1 for a in accs
@@ -3775,7 +4221,11 @@ async def api_stats(request):
 
     teams_raw = load_all_team_files()
     teams = [_build_team_state(t, i + 1) for i, t in enumerate(teams_raw)]
-    total_gained = sum(int(t.get("gained_glory", 0) or 0) for t in teams) or bot_state.total_gained_glory
+    team_total_gained = sum(int(t.get("gained_glory", 0) or 0) for t in teams)
+    file_glory = _read_glory_file()
+    global_diff = max(0, file_glory - int(bot_state.started_glory or 0))
+    total_gained = max(team_total_gained, int(bot_state.total_gained_glory or 0),
+                       int(bot_state.parsed_glory_gained or 0), global_diff)
 
     data = {
         "accounts": accs,
@@ -3783,7 +4233,7 @@ async def api_stats(request):
         "teams": teams,
         "total_accounts": len(accs),
         "total_online": online,
-        "total_matches": bot_state.total_matches,
+        "total_matches": max(int(bot_state.total_matches or 0), int(bot_state.parsed_match_closed or 0)),
         "total_matches_started": bot_state.matches_started,
         "total_active_matches": active_matches,
         "total_gained_exp": bot_state.total_exp_gained,
@@ -3855,6 +4305,8 @@ async def api_guild_stop(request):
     if not group_id and not clan_id:
         return aiohttp.web.json_response({"ok": False, "error": "group_id or clan_id required"}, status=400)
 
+    if clan_id:
+        _user_stopped_clans.add(str(clan_id))
     target_gids = []
     if group_id:
         target_gids.append(group_id)
@@ -3866,7 +4318,6 @@ async def api_guild_stop(request):
                     target_gids.append(gid)
 
     stopped = []
-    now = time.time()
     for gid in target_gids:
         t = bot_state._timer_tasks.pop(str(gid), None)
         if t and not t.done():
@@ -3878,31 +4329,9 @@ async def api_guild_stop(request):
                 break
         if not target:
             continue
-        accs = target.get("accounts", [])
-        try:
-            squad_pool.stop_squad(gid, accs)
-        except Exception:
-            pass
-        for a in accs:
-            uid_s = str(a.get("uid") or "")
-            acc_id = str(a.get("account_id") or "")
-            for k in {uid_s, acc_id,
-                      bot_state.auth_to_game_id.get(uid_s),
-                      bot_state.game_to_auth_id.get(acc_id)}:
-                if not k:
-                    continue
-                try:
-                    br_engine.cancel_matches_for_uid(k)
-                except Exception:
-                    pass
-                if k in bot_state.account_workers:
-                    task = bot_state.account_workers.pop(k)
-                    if not task.done():
-                        task.cancel()
-                bot_state.update_status(k, "OFFLINE", 0)
-        delete_team_file(gid)
-        _team_states.pop(gid, None)
         _stuck_since.pop(gid, None)
+        _retry_in_progress.discard(gid)
+        await _abort_team_internal(gid, target, str(target.get("clan_id") or ""), str(target.get("region") or "IND"))
         stopped.append(gid)
 
     if stopped:
@@ -3922,12 +4351,12 @@ def create_web_app():
     if os.path.exists(ASSETS_DIR):
         app.router.add_static("/assets/", ASSETS_DIR, name="assets")
 
-    # Main panel (no login)
+    # Public panel (no login)
     app.router.add_get("/", serve_index)
     app.router.add_get("/index", serve_index)
     app.router.add_get("/dashboard", serve_index)
 
-    # Core API (used by index.html)
+    # Core API used by index.html
     app.router.add_get("/api/ping", api_ping)
     app.router.add_get("/api/state", api_state)
     app.router.add_get("/api/progress", api_progress)
@@ -3983,9 +4412,9 @@ async def main():
     print_success(f"XIRUS MODZ Web Server Online -> http://localhost:{WEB_PORT}")
     print_info(f"Open the panel in your browser: http://localhost:{WEB_PORT}/")
 
-    # Start 7-sec auto-retry monitor for stuck squads
+    # Auto-retry monitor
     asyncio.create_task(_squad_retry_monitor())
-    print_info("Auto-retry monitor started — stuck squads retry after 7s")
+    print_info(f"Auto-retry monitor active — stuck squads rebuild after {int(RETRY_DELAY_SECONDS)}s")
 
     # Autoload existing teams
     existing_teams = load_all_team_files()
@@ -4024,14 +4453,14 @@ async def main():
                 cached_entry = {
                     "uid": uid, "password": pwd,
                     "account_id": str(a.get("account_id") or uid),
-                    "nickname": str(a.get("nickname") or a.get("name") or f"Bot_{uid[-4:]}"),
+                    "nickname": str(a.get("nickname") or a.get("name") or _generate_xirus_name()),
                     "region": reg,
                     "level": int(a.get("level", 2) or 2),
                     "exp": int(a.get("exp", 48) or 48),
                     "likes": 0, "token": tok_val,
                     "server_url": _normalize_server_url(a.get("server_url"), reg),
-                    "functional_addrs": a.get("functional_addrs") or ("" if reg == "IND" else "202.81.106.94:39698"),
-                    "informational_addrs": a.get("informational_addrs") or ("" if reg == "IND" else "202.81.106.13:39800"),
+                    "functional_addrs": a.get("functional_addrs") or "202.81.106.94:39698",
+                    "informational_addrs": a.get("informational_addrs") or "202.81.106.13:39800",
                     "access_token": a.get("access_token", ""),
                     "auth_type": "guest", "auth_uid": uid, "auth_password": pwd,
                     "release_version": "OB56", "client_version": "1.135.2",
@@ -4077,21 +4506,21 @@ async def main():
             if pool_accs and not is_completed_group:
                 if getattr(squad_pool, "_started", False):
                     try:
-                        wid = squad_pool.start_squad(gid, clan, reg, pool_accs, pool_cached)
+                        wid = squad_pool.start_squad(gid, "", reg, pool_accs, pool_cached)
                         print_success(f"Autoloaded team #{gid} ({len(pool_accs)} bots) -> Core worker #{wid} | Clan: {clan}")
                     except Exception as e:
                         print_warning(f"Autoload pool start failed for {gid}: {e}")
                         for a in pool_accs:
                             task = asyncio.create_task(br_engine.account_loop_guest(
                                 a["uid"], a["password"],
-                                region_override=reg, clan_override=clan, group_id=gid,
+                                region_override=reg, clan_override="", group_id=gid,
                             ))
                             bot_state.account_workers[a["uid"]] = task
                 else:
                     for a in pool_accs:
                         task = asyncio.create_task(br_engine.account_loop_guest(
                             a["uid"], a["password"],
-                            region_override=reg, clan_override=clan, group_id=gid,
+                            region_override=reg, clan_override="", group_id=gid,
                         ))
                         bot_state.account_workers[a["uid"]] = task
                     print_success(f"Autoloaded team #{gid} ({len(pool_accs)} bots) in single-process mode")
