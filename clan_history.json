@@ -1,0 +1,29 @@
+{
+  "3323232": {
+    "initial_total_glory": null,
+    "initial_weekly_glory": null,
+    "started_at": 1797611289.824236,
+    "history": [],
+    "last_info": {},
+    "group_bot_baselines": {
+      "3323232": {
+        "19473425027": {
+          "weekly": 0,
+          "total": 0
+        },
+        "19473425204": {
+          "weekly": 0,
+          "total": 0
+        },
+        "19473425670": {
+          "weekly": 0,
+          "total": 0
+        },
+        "19473425533": {
+          "weekly": 0,
+          "total": 0
+        }
+      }
+    }
+  }
+}
