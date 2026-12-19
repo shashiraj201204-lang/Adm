@@ -110,6 +110,8 @@ os.makedirs(ASSETS_DIR, exist_ok=True)
 TOKEN_CACHE_TTL = 21600
 DEFAULT_USERNAME = os.environ.get("DEFAULT_USERNAME", "XIRUS MODZ")
 GROUP_FAIL_RETRY_DELAY = 7.0
+TEAM_NOT_FULL_RELOGIN_SEC = 20.0
+UDP_BLIP_IDLE_TIMEOUT = 45.0
 DEFAULT_BIO_PREFIX = os.environ.get("DEFAULT_BIO_PREFIX", "[FF0000]XIRUS MODZ")
 DEFAULT_GUEST_PREFIX = "XIRUS MODZ"
 _SUPERSCRIPT_DIGITS = "¹²³⁴⁵⁶⁷⁸⁹⁰"
@@ -406,6 +408,14 @@ class BotState:
     def log(self, msg: str, level: str = "info"):
         try:
             text = str(msg)
+            # Keep Match # numbering strictly cumulative (all matches started) even after reconnects
+            if "[MATCH FOUND]" in text and "| Match #" in text:
+                m_mf = re.search(r"\[MATCH FOUND\]\s+(\d+)\b.*?\|\s+Match #(\d+)\s+\((\d+/\d+)\)", text)
+                if m_mf:
+                    _mf_uid = m_mf.group(1)
+                    _cum_disp = int(_BOT_TOTAL_STARTED.get(_mf_uid, 0))
+                    if _cum_disp > int(m_mf.group(2)):
+                        text = text.replace(f"| Match #{m_mf.group(2)} ", f"| Match #{_cum_disp} ", 1)
             t = datetime.now().strftime("%H:%M:%S")
             self.logs.append({"t": time.time(), "time": t, "message": text, "level": level})
             if len(self.logs) > 600:
@@ -523,7 +533,8 @@ class BotState:
             "gained_exp": existing.get("gained_exp", 0),
             "matches": existing.get("matches", 0),
             "matches_played": existing.get("matches", 0),
-            "active_matches": existing.get("active_matches", 0),
+            "matches_started": max(int(existing.get("matches_started", 0) or 0), int(_BOT_TOTAL_STARTED.get(uid, 0) or 0)),
+            "active_matches": max(int(existing.get("active_matches", 0) or 0), int((getattr(br_engine, "_match_counters", {}) or {}).get(uid, 0) or 0)) if "br_engine" in globals() else existing.get("active_matches", 0),
             "last_match_time": existing.get("last_match_time", "Ready"),
             "is_paused": (cur_status == "PAUSED"),
             "updated_at": time.time(),
@@ -616,11 +627,15 @@ from squad_pool import SquadWorkerPool
 br_engine.set_bot_state(bot_state)
 squad_pool = SquadWorkerPool()
 
-# Track intentionally stopped / permanently banned UIDs so the auto-heal watchdog never revives them
+# Track intentionally stopped / permanently banned UIDs, cumulative started matches, and single-worker tokens
 _INTENTIONALLY_STOPPED_UIDS: set = set()
 _BANNED_UIDS: set = set()
-_SQUAD_INCOMPLETE_SINCE: Dict[str, float] = {}
+_SQUAD_LAST_FULL_AT: Dict[str, float] = {}
+_SQUAD_LAST_RELOGIN_AT: Dict[str, float] = {}
+_SQUAD_LAST_MATCH_TOTAL: Dict[str, int] = {}
 _BOT_REVIVE_COOLDOWN: Dict[str, float] = {}
+_BOT_TOTAL_STARTED: Dict[str, int] = {}
+_ACTIVE_WORKER_TOKEN: Dict[str, str] = {}
 
 
 def _mark_uids_stopped(uids):
@@ -628,6 +643,7 @@ def _mark_uids_stopped(uids):
         s = str(u or "").strip()
         if s:
             _INTENTIONALLY_STOPPED_UIDS.add(s)
+            _ACTIVE_WORKER_TOKEN.pop(s, None)
 
 
 def _clear_uids_stopped(uids):
@@ -638,15 +654,54 @@ def _clear_uids_stopped(uids):
             _BANNED_UIDS.discard(s)
 
 
-def _cleanup_stale_match_counters(keys):
+def _cleanup_stale_match_counters(keys, reset_cumulative: bool = True):
     try:
         mc = getattr(br_engine, "_match_counters", None)
         if isinstance(mc, dict):
             for k in (keys or ()):
                 if k:
                     mc.pop(str(k), None)
+        if reset_cumulative:
+            for k in (keys or ()):
+                if k:
+                    _BOT_TOTAL_STARTED.pop(str(k), None)
     except Exception:
         pass
+
+
+def _next_cumulative_match_no(uid_key: str) -> int:
+    k = str(uid_key or "").strip()
+    if not k:
+        return 1
+    nxt = int(_BOT_TOTAL_STARTED.get(k, 0)) + 1
+    _BOT_TOTAL_STARTED[k] = nxt
+    try:
+        resolved = bot_state._resolve_uid(k)
+        if resolved in bot_state.accounts:
+            bot_state.accounts[resolved]["matches_started"] = nxt
+    except Exception:
+        pass
+    return nxt
+
+
+def _spawn_single_direct_worker(uid_s: str, password: str, region: str, clan_id: str, group_id: str) -> Optional[asyncio.Task]:
+    """Guarantee at most ONE direct asyncio worker task per UID (eliminates duplicate-login TCP kick loops)."""
+    u = str(uid_s or "").strip()
+    if not u or not password:
+        return None
+    existing = bot_state.account_workers.get(u)
+    if existing is not None and not existing.done():
+        return existing
+    tok = uuid.uuid4().hex
+    _ACTIVE_WORKER_TOKEN[u] = tok
+    _clear_uids_stopped((u,))
+    task = asyncio.create_task(br_engine.account_loop_guest(
+        u, password, region_override=region, clan_override=clan_id, group_id=group_id
+    ))
+    setattr(task, "_xirus_tok", tok)
+    _attach_worker_queue_hook(task)
+    bot_state.account_workers[u] = task
+    return task
 
 
 # ==================== XIRUS MODZ RUNTIME HOOKS (ONLY IN app.py) ====================
@@ -666,14 +721,21 @@ def _install_xirus_runtime_hooks():
     except Exception:
         pass
 
-    # 2. Retry group after 7s ONLY when group/team formation actually fails (keeps match-found & search speed 100% max)
+    # 2. Retry group after 7s on group fail (instant on 20s auto-relogin); keep UDP blip tolerance high
+    try:
+        if float(getattr(br_engine, "MATCH_IDLE_TIMEOUT", 25.0) or 25.0) < UDP_BLIP_IDLE_TIMEOUT:
+            br_engine.MATCH_IDLE_TIMEOUT = UDP_BLIP_IDLE_TIMEOUT
+    except Exception:
+        pass
+
     try:
         if not getattr(br_engine, "_xirus_group_retry_patched", False):
             _orig_trigger_restart = br_engine._trigger_squad_restart
 
             async def _xirus_trigger_squad_restart(ts: dict, reason: str = "Squad restart", relogin: bool = False):
                 low = str(reason or "").lower()
-                is_group_fail = any(
+                is_auto_relogin = "auto relogin" in low or "watchdog" in low
+                is_group_fail = (not is_auto_relogin) and any(
                     k in low for k in (
                         "incomplete squad",
                         "member dropped",
@@ -705,16 +767,26 @@ def _install_xirus_runtime_hooks():
     except Exception:
         pass
 
-    # 2b. Guard br_engine.account_loop_guest against unexpected worker exit (while respecting bans & manual stops)
+    # 2b. Single-worker token guard on br_engine.account_loop_guest (NEVER spawns duplicate workers!)
     try:
         if not getattr(br_engine, "_xirus_worker_guard_patched", False):
             _orig_account_loop_guest = br_engine.account_loop_guest
 
             async def _xirus_account_loop_guest(uid, password, region_override=None, clan_override=None, group_id=None):
                 uid_s = str(uid or "").strip()
+                cur_task = asyncio.current_task()
+                my_tok = getattr(cur_task, "_xirus_tok", None)
+                if not my_tok:
+                    my_tok = uuid.uuid4().hex
+                    if cur_task is not None:
+                        setattr(cur_task, "_xirus_tok", my_tok)
+                    _ACTIVE_WORKER_TOKEN[uid_s] = my_tok
+
                 while True:
+                    if _ACTIVE_WORKER_TOKEN.get(uid_s) != my_tok:
+                        return
                     if uid_s in _INTENTIONALLY_STOPPED_UIDS or uid_s in _BANNED_UIDS:
-                        break
+                        return
                     try:
                         await _orig_account_loop_guest(
                             uid,
@@ -724,40 +796,61 @@ def _install_xirus_runtime_hooks():
                             group_id=group_id,
                         )
                     except asyncio.CancelledError:
-                        if uid_s in _INTENTIONALLY_STOPPED_UIDS:
-                            raise
-                        bot_state.log(
-                            f"[XIRUS MODZ] Worker {uid_s} cancelled unexpectedly -> auto-reviving in 2s...",
-                            "warning",
-                        )
-                        await asyncio.sleep(2.0)
-                        continue
+                        # Always honor task cancellation cleanly (never revive inside a cancelled task -> zero duplicate workers)
+                        raise
                     except Exception as exc:
-                        if uid_s in _INTENTIONALLY_STOPPED_UIDS:
-                            break
+                        if _ACTIVE_WORKER_TOKEN.get(uid_s) != my_tok or uid_s in _INTENTIONALLY_STOPPED_UIDS:
+                            return
                         bot_state.log(
-                            f"[XIRUS MODZ] Worker {uid_s} error ({exc}) -> auto-reviving in 2s...",
+                            f"[XIRUS MODZ] Worker {uid_s} network/runtime error ({exc}) -> reconnecting in 2s...",
                             "warning",
                         )
                         await asyncio.sleep(2.0)
                         continue
 
+                    if _ACTIVE_WORKER_TOKEN.get(uid_s) != my_tok or uid_s in _INTENTIONALLY_STOPPED_UIDS:
+                        return
                     live_acc = bot_state.get_account(uid_s)
                     if str(live_acc.get("status") or "").upper() == "ERROR":
                         recent_logs = bot_state.logs[-15:]
                         if any("permanently banned" in str(x.get("message", "")).lower() and uid_s in str(x.get("message", "")) for x in recent_logs):
                             _BANNED_UIDS.add(uid_s)
-                            break
-                    if uid_s in _INTENTIONALLY_STOPPED_UIDS:
-                        break
+                            return
+                    # If _orig_account_loop_guest returned normally due to internal CancelledError catch, check token before retrying
+                    if _ACTIVE_WORKER_TOKEN.get(uid_s) != my_tok or uid_s in _INTENTIONALLY_STOPPED_UIDS:
+                        return
                     bot_state.log(
-                        f"[XIRUS MODZ] Worker {uid_s} stopped unexpectedly -> auto-reconnecting in 2s...",
+                        f"[XIRUS MODZ] Worker {uid_s} session paused/ended -> reconnecting in 2s...",
                         "warning",
                     )
                     await asyncio.sleep(2.0)
 
             br_engine.account_loop_guest = _xirus_account_loop_guest
             br_engine._xirus_worker_guard_patched = True
+    except Exception:
+        pass
+
+    # 2c. Wrap br_engine.play_game: cumulative match numbering (never resets to #1 on reconnect) + 2s internet blip tolerance
+    try:
+        if not getattr(br_engine, "_xirus_play_game_patched", False):
+            _orig_play_game = br_engine.play_game
+
+            async def _xirus_play_game(server_ip_port, thunder, sharma, udp_key, match_code, account_id,
+                                       player_region, client_version, key, iv, match_index,
+                                       on_match_complete=None, bot_uid=None, remote_mode=False):
+                stat_k = str(bot_uid or account_id)
+                cum_no = _next_cumulative_match_no(stat_k)
+                return await _orig_play_game(
+                    server_ip_port, thunder, sharma, udp_key, match_code, account_id,
+                    player_region, client_version, key, iv,
+                    match_index=cum_no,
+                    on_match_complete=on_match_complete,
+                    bot_uid=bot_uid,
+                    remote_mode=remote_mode,
+                )
+
+            br_engine.play_game = _xirus_play_game
+            br_engine._xirus_play_game_patched = True
     except Exception:
         pass
 
@@ -3794,13 +3887,7 @@ async def create_four_accounts(region: str, clan_id: str, count: int = 4, passwo
             })
             _clear_uids_stopped((uid_s, acc_id_s))
             if not squad_pool._started:
-                task = asyncio.create_task(br_engine.account_loop_guest(
-                    uid_s, a["password"],
-                    region_override=region, clan_override=clan_id,
-                    group_id=gid
-                ))
-                _attach_worker_queue_hook(task)
-                bot_state.account_workers[uid_s] = task
+                _spawn_single_direct_worker(uid_s, a["password"], region, clan_id, gid)
                 _prog(f"   [OK] Bot {i+1}/{len(accounts)} active ({nick_s} · {uid_s})")
 
         if squad_pool._started and pool_accounts:
@@ -3970,13 +4057,7 @@ async def launch_custom_accounts(region: str, clan_id: str, custom_accounts: Lis
             })
             _clear_uids_stopped((uid_s, acc_id_s))
             if not squad_pool._started:
-                task = asyncio.create_task(br_engine.account_loop_guest(
-                    uid_s, a["password"],
-                    region_override=region, clan_override=clan_id,
-                    group_id=gid
-                ))
-                _attach_worker_queue_hook(task)
-                bot_state.account_workers[uid_s] = task
+                _spawn_single_direct_worker(uid_s, a["password"], region, clan_id, gid)
                 _prog(f"   [OK] Custom bot {i+1}/{len(logged_accounts)} active ({nick_s})")
 
         if squad_pool._started and pool_accounts:
@@ -5308,11 +5389,7 @@ def _restart_team_accounts(t: dict) -> int:
                 "token": a.get("jwt_token") or a.get("token"),
             })
             if not squad_pool._started:
-                task = asyncio.create_task(br_engine.account_loop_guest(
-                    u, pwd, region_override=reg, clan_override=clan, group_id=gid
-                ))
-                _attach_worker_queue_hook(task)
-                bot_state.account_workers[u] = task
+                _spawn_single_direct_worker(u, pwd, reg, clan, gid)
             bot_state.update_status(resolved, "CONNECTING", 0)
             affected += 1
     if squad_pool._started and pool_accs:
@@ -7394,6 +7471,7 @@ async def main():
 
     br_engine.MAX_CONCURRENT_MATCHES = MAX_CONCURRENT_PER_MEMBER
     br_engine.MAX_TOTAL_MATCHES = MAX_CONCURRENT_MATCHES
+    br_engine.MATCH_IDLE_TIMEOUT = UDP_BLIP_IDLE_TIMEOUT
 
     loop = asyncio.get_running_loop()
 
@@ -7545,13 +7623,7 @@ async def main():
                     print_success(f"Autoloaded squad #{gid} ({len(pool_accs)} bots) -> Core worker #{wid} | Clan: {clan}")
                 else:
                     for pa in pool_accs:
-                        t_w = asyncio.create_task(br_engine.account_loop_guest(
-                            pa["uid"], pa["password"],
-                            region_override=reg, clan_override=clan,
-                            group_id=gid
-                        ))
-                        _attach_worker_queue_hook(t_w)
-                        bot_state.account_workers[pa["uid"]] = t_w
+                        _spawn_single_direct_worker(pa["uid"], pa["password"], reg, clan, gid)
                     print_success(f"Autoloaded squad #{gid} ({len(pool_accs)} bots) -> Direct asyncio | Clan: {clan}")
 
     if bot_state.guild_queue:
@@ -7576,13 +7648,20 @@ async def main():
                 pass
 
     async def _squad_health_watchdog_loop():
-        """Auto-heal watchdog (works in BOTH squad_pool AND direct asyncio): revives ONLY stopped/offline bots without touching healthy bots' live UDP matches."""
+        """
+        Rock-solid 1-second squad health monitor:
+        - NEVER cancels live worker tasks (so 50+ active UDP matches stay 100% alive across 2s internet drops & reconnects!)
+        - NEVER resets match count to #1
+        - NEVER spawns duplicate workers for the same UID
+        - If a squad is NOT full (4/4) for 20 seconds continuously -> invalidates cache & triggers clean auto-relogin (relogin=True) + closes stalled TCP sockets only, keeping all live UDP matches untouched!
+        """
         while True:
-            await asyncio.sleep(5.0)
+            await asyncio.sleep(1.0)
             try:
                 now_w = time.time()
                 teams_now = load_all_team_files()
                 active_gids = set()
+
                 for t in teams_now:
                     gid = str(t.get("group_id") or t.get("clan_id") or "default")
                     cid = str(t.get("clan_id") or "")
@@ -7591,7 +7670,7 @@ async def main():
 
                     tmr = bot_state.group_timers.get(gid)
                     if tmr and tmr.get("status") == "completed":
-                        _SQUAD_INCOMPLETE_SINCE.pop(gid, None)
+                        _SQUAD_LAST_FULL_AT.pop(gid, None)
                         continue
 
                     accs = t.get("accounts") or []
@@ -7599,10 +7678,10 @@ async def main():
                         continue
 
                     if all(bot_state.is_paused(str(a.get("uid") or a.get("account_id") or "")) for a in accs):
-                        _SQUAD_INCOMPLETE_SINCE.pop(gid, None)
+                        _SQUAD_LAST_FULL_AT[gid] = now_w
                         continue
 
-                    # 1) Revive any bot that unexpectedly stopped or went OFFLINE (never touching live bots)
+                    # 1) Revive ONLY genuinely dead/finished worker tasks (never cancelling a running task!)
                     for a in accs:
                         u = str(a.get("uid") or "").strip()
                         aid = str(a.get("account_id") or u).strip()
@@ -7611,113 +7690,165 @@ async def main():
                             continue
                         if u in _INTENTIONALLY_STOPPED_UIDS or u in _BANNED_UIDS or bot_state.is_paused(u):
                             continue
-                        if now_w - _BOT_REVIVE_COOLDOWN.get(u, 0.0) < 12.0:
-                            continue
 
                         if not squad_pool._started:
                             wt = bot_state.account_workers.get(u)
-                            if wt is None or wt.done():
+                            if (wt is None or wt.done()) and (now_w - _BOT_REVIVE_COOLDOWN.get(u, 0.0)) >= 5.0:
                                 _BOT_REVIVE_COOLDOWN[u] = now_w
                                 bot_state.log(
-                                    f"[XIRUS MODZ] Watchdog reviving stopped bot {u} (Team #{gid})...",
+                                    f"[XIRUS MODZ] Watchdog reviving dead bot {u} (Team #{gid})...",
                                     "warning",
                                 )
                                 _clear_uids_stopped((u, aid))
-                                bot_state.update_status(aid or u, "CONNECTING", 0)
-                                new_t = asyncio.create_task(br_engine.account_loop_guest(
-                                    u, pwd, region_override=reg, clan_override=cid, group_id=gid
-                                ))
-                                _attach_worker_queue_hook(new_t)
-                                bot_state.account_workers[u] = new_t
+                                bot_state.update_status(aid or u, "CONNECTING", None)
+                                _spawn_single_direct_worker(u, pwd, reg, cid, gid)
                         else:
                             live = bot_state.get_account(u) or bot_state.get_account(aid)
                             st = str(live.get("status") or "").upper()
                             upd = float(live.get("updated_at") or 0)
-                            # Revive immediately if worker went OFFLINE (like 'Worker ... stopped') or stuck in ERROR
-                            if st == "OFFLINE" and (now_w - upd) >= 4.0:
+                            if st == "OFFLINE" and (now_w - upd) >= 8.0 and (now_w - _BOT_REVIVE_COOLDOWN.get(u, 0.0)) >= 12.0:
                                 _BOT_REVIVE_COOLDOWN[u] = now_w
                                 bot_state.log(
-                                    f"[XIRUS MODZ] Watchdog reviving offline bot {u} in pool (Team #{gid})...",
+                                    f"[XIRUS MODZ] Watchdog reviving offline pool bot {u} (Team #{gid})...",
                                     "warning",
                                 )
                                 _clear_uids_stopped((u, aid))
                                 squad_pool.restart_uid(u, pwd, reg, cid, gid, [u, aid])
-                                bot_state.update_status(aid or u, "CONNECTING", 0)
+                                bot_state.update_status(aid or u, "CONNECTING", None)
 
-                    # 2) Detect stuck partial squad (e.g. 2/4 online for >35s) and revive ONLY missing peer(s)
+                    # 2) Track whether squad is full (4/4 online OR 4/4 in team OR actively finding matches)
                     if len(accs) >= 2:
+                        need_n = len(accs)
+                        cur_matches_sum = sum(
+                            int(_BOT_TOTAL_STARTED.get(str(a.get("account_id") or a.get("uid") or ""), 0))
+                            + int((bot_state.get_account(str(a.get("uid") or "")) or {}).get("active_matches", 0) or 0)
+                            for a in accs
+                        )
+                        prev_m_sum = _SQUAD_LAST_MATCH_TOTAL.get(gid, -1)
+                        match_progressed = (prev_m_sum >= 0 and cur_matches_sum > prev_m_sum)
+                        _SQUAD_LAST_MATCH_TOTAL[gid] = cur_matches_sum
+
+                        # Check if squad is full right now
+                        is_full_now = False
+                        ts = None
                         if not squad_pool._started:
                             ts = getattr(br_engine, "_team_states", {}).get(gid)
                             if isinstance(ts, dict):
-                                peers = ts.get("peers") or {}
-                                if len(peers) < len(accs):
-                                    since = _SQUAD_INCOMPLETE_SINCE.setdefault(gid, now_w)
-                                    if (now_w - since) >= 35.0:
-                                        _SQUAD_INCOMPLETE_SINCE[gid] = now_w
-                                        revived_any = False
-                                        for a in accs:
-                                            u = str(a.get("uid") or "").strip()
-                                            aid = str(a.get("account_id") or u).strip()
-                                            pwd = str(a.get("password") or "").strip()
-                                            if not u or not pwd or u in _INTENTIONALLY_STOPPED_UIDS or u in _BANNED_UIDS or bot_state.is_paused(u):
-                                                continue
-                                            resolved = bot_state._resolve_uid(u)
-                                            if (aid not in peers) and (u not in peers) and (resolved not in peers):
-                                                old_wt = bot_state.account_workers.get(u)
-                                                if old_wt and not old_wt.done():
-                                                    _mark_uids_stopped((u,))
-                                                    old_wt.cancel()
-                                                    await asyncio.sleep(0.05)
-                                                _clear_uids_stopped((u, aid, resolved))
-                                                _BOT_REVIVE_COOLDOWN[u] = now_w
-                                                bot_state.update_status(aid or u, "CONNECTING", 0)
-                                                new_t = asyncio.create_task(br_engine.account_loop_guest(
-                                                    u, pwd, region_override=reg, clan_override=cid, group_id=gid
-                                                ))
-                                                _attach_worker_queue_hook(new_t)
-                                                bot_state.account_workers[u] = new_t
-                                                revived_any = True
-                                                bot_state.log(
-                                                    f"[XIRUS MODZ] Watchdog reconnected stuck peer {aid or u} (Team #{gid})",
-                                                    "warning",
-                                                )
-                                        if revived_any:
-                                            try:
-                                                await br_engine._trigger_squad_restart(ts, "Watchdog revived missing peer(s)")
-                                            except Exception:
-                                                pass
-                                else:
-                                    _SQUAD_INCOMPLETE_SINCE.pop(gid, None)
+                                peers_n = len(ts.get("peers") or {})
+                                conf_n = len(ts.get("confirmed_members") or set())
+                                if peers_n >= need_n or conf_n >= need_n or match_progressed:
+                                    is_full_now = True
                         else:
-                            # Pool mode: check if any bot has been stuck in CONNECTING/OFFLINE/ERROR while others are online
-                            healthy_cnt = 0
-                            stuck_bots = []
+                            online_cnt = 0
                             for a in accs:
                                 u = str(a.get("uid") or "").strip()
                                 aid = str(a.get("account_id") or u).strip()
-                                pwd = str(a.get("password") or "").strip()
                                 live = bot_state.get_account(u) or bot_state.get_account(aid)
                                 st = str(live.get("status") or "").upper()
-                                upd = float(live.get("updated_at") or 0)
                                 if st in ("ONLINE", "IN_MATCH", "SEARCHING", "IN_TEAM", "JOINING"):
-                                    healthy_cnt += 1
-                                elif u and pwd and u not in _INTENTIONALLY_STOPPED_UIDS and u not in _BANNED_UIDS and not bot_state.is_paused(u):
-                                    if (now_w - upd) >= 25.0 and (now_w - _BOT_REVIVE_COOLDOWN.get(u, 0.0)) >= 20.0:
-                                        stuck_bots.append((u, aid, pwd))
-                            if healthy_cnt > 0 and stuck_bots:
-                                for u, aid, pwd in stuck_bots:
-                                    _BOT_REVIVE_COOLDOWN[u] = now_w
-                                    _clear_uids_stopped((u, aid))
-                                    bot_state.log(
-                                        f"[XIRUS MODZ] Watchdog reviving stuck pool bot {u} ({healthy_cnt}/{len(accs)} online)...",
-                                        "warning",
-                                    )
-                                    squad_pool.restart_uid(u, pwd, reg, cid, gid, [u, aid])
-                                    bot_state.update_status(aid or u, "CONNECTING", 0)
+                                    online_cnt += 1
+                            if online_cnt >= need_n or match_progressed:
+                                is_full_now = True
 
-                for stale_gid in list(_SQUAD_INCOMPLETE_SINCE.keys()):
+                        # If squad is holding at max 250 concurrent matches, treat as healthy
+                        holding_at_cap = False
+                        if br_engine.MAX_CONCURRENT_MATCHES > 0:
+                            for a in accs:
+                                u = str(a.get("uid") or "").strip()
+                                aid = str(a.get("account_id") or u).strip()
+                                live = bot_state.get_account(u) or bot_state.get_account(aid)
+                                if int(live.get("active_matches", 0) or 0) >= br_engine.MAX_CONCURRENT_MATCHES:
+                                    holding_at_cap = True
+                                    break
+
+                        if is_full_now or holding_at_cap or (gid not in _SQUAD_LAST_FULL_AT):
+                            _SQUAD_LAST_FULL_AT[gid] = now_w
+                            continue
+
+                        # Team has NOT been full for TEAM_NOT_FULL_RELOGIN_SEC (20s) -> clean auto-relogin WITHOUT killing live UDP matches!
+                        not_full_elapsed = now_w - _SQUAD_LAST_FULL_AT[gid]
+                        since_last_relogin = now_w - _SQUAD_LAST_RELOGIN_AT.get(gid, 0.0)
+                        if not_full_elapsed >= TEAM_NOT_FULL_RELOGIN_SEC and since_last_relogin >= TEAM_NOT_FULL_RELOGIN_SEC:
+                            _SQUAD_LAST_FULL_AT[gid] = now_w
+                            _SQUAD_LAST_RELOGIN_AT[gid] = now_w
+                            if not squad_pool._started:
+                                peers_n = len((ts or {}).get("peers") or {}) if isinstance(ts, dict) else 0
+                                bot_state.log(
+                                    f"[XIRUS MODZ] Team #{gid} not full ({peers_n}/{need_n}) for {int(TEAM_NOT_FULL_RELOGIN_SEC)}s -> auto relogin (keeping all live UDP matches!)...",
+                                    "warning",
+                                )
+                                # Invalidate token cache for all bots in this squad so they do a fresh MajorLogin
+                                for a in accs:
+                                    u = str(a.get("uid") or "").strip()
+                                    aid = str(a.get("account_id") or u).strip()
+                                    for ck in (u, aid):
+                                        if ck:
+                                            cache_invalidate(ck)
+                                            try:
+                                                br_engine.cache_invalidate(ck)
+                                            except Exception:
+                                                pass
+                                # Trigger clean relogin via epoch bump (breaks TCP loop via 'Cache expired', NEVER cancels live UDP matches!)
+                                if isinstance(ts, dict):
+                                    try:
+                                        await br_engine._trigger_squad_restart(
+                                            ts,
+                                            f"Team not full ({peers_n}/{need_n}) for {int(TEAM_NOT_FULL_RELOGIN_SEC)}s -> auto relogin",
+                                            relogin=True,
+                                        )
+                                    except Exception:
+                                        pass
+                                    # Gently close any stalled TCP writers so half-open sockets after an internet blip wake up immediately
+                                    try:
+                                        async with ts["lock"]:
+                                            stalled_writers = [
+                                                (p_info or {}).get("writer")
+                                                for p_info in (ts.get("peers") or {}).values()
+                                            ]
+                                        for sw in stalled_writers:
+                                            if sw is not None and not sw.is_closing():
+                                                try:
+                                                    sw.close()
+                                                except Exception:
+                                                    pass
+                                    except Exception:
+                                        pass
+                                # Also revive any genuinely dead worker tasks
+                                for a in accs:
+                                    u = str(a.get("uid") or "").strip()
+                                    pwd = str(a.get("password") or "").strip()
+                                    if u and pwd and u not in _INTENTIONALLY_STOPPED_UIDS and u not in _BANNED_UIDS and not bot_state.is_paused(u):
+                                        wt = bot_state.account_workers.get(u)
+                                        if wt is None or wt.done():
+                                            _spawn_single_direct_worker(u, pwd, reg, cid, gid)
+                            else:
+                                # Pool mode: restart only the non-online bot(s)
+                                bot_state.log(
+                                    f"[XIRUS MODZ] Pool Team #{gid} not full for {int(TEAM_NOT_FULL_RELOGIN_SEC)}s -> auto relogin missing bot(s)...",
+                                    "warning",
+                                )
+                                for a in accs:
+                                    u = str(a.get("uid") or "").strip()
+                                    aid = str(a.get("account_id") or u).strip()
+                                    pwd = str(a.get("password") or "").strip()
+                                    if not u or not pwd or u in _INTENTIONALLY_STOPPED_UIDS or u in _BANNED_UIDS or bot_state.is_paused(u):
+                                        continue
+                                    live = bot_state.get_account(u) or bot_state.get_account(aid)
+                                    st = str(live.get("status") or "").upper()
+                                    if st not in ("ONLINE", "IN_MATCH", "SEARCHING", "IN_TEAM"):
+                                        cache_invalidate(u)
+                                        try:
+                                            br_engine.cache_invalidate(u)
+                                        except Exception:
+                                            pass
+                                        squad_pool.restart_uid(u, pwd, reg, cid, gid, [u, aid])
+                                        bot_state.update_status(aid or u, "CONNECTING", None)
+
+                for stale_gid in list(_SQUAD_LAST_FULL_AT.keys()):
                     if stale_gid not in active_gids:
-                        _SQUAD_INCOMPLETE_SINCE.pop(stale_gid, None)
+                        _SQUAD_LAST_FULL_AT.pop(stale_gid, None)
+                        _SQUAD_LAST_RELOGIN_AT.pop(stale_gid, None)
+                        _SQUAD_LAST_MATCH_TOTAL.pop(stale_gid, None)
             except asyncio.CancelledError:
                 break
             except Exception:
